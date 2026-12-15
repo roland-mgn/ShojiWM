@@ -1169,11 +1169,13 @@ pub fn clipped_surface_elements(
     }
     match clip {
         Some(clip) if matches!(window.underlying_surface(), WindowSurface::Wayland(_)) => {
-            // CSS-like parent clipping belongs to the toplevel/root surface. Subsurfaces are
-            // separate protocol surfaces and may intentionally extend outside the root surface
-            // (Chrome uses some subsurfaces like popups). Do not infer the root element from the
-            // render-element order: Smithay traverses the surface tree in paint order, so a
-            // below-sibling subsurface can appear before the root. Match by resource id instead.
+            // CSS-like parent clipping belongs to the toplevel/root surface and any
+            // subsurfaces that sit inside the window's clip bounds (e.g. Firefox's
+            // WebRender canvas subsurface). Subsurfaces that genuinely extend outside
+            // the window bounds (e.g. Chromium popup subsurfaces) are left unclipped.
+            // Do not infer the root element from render-element order: Smithay traverses
+            // the surface tree in paint order, so a below-sibling subsurface can appear
+            // before the root. Match by resource id instead.
             let root_id = match window.underlying_surface() {
                 WindowSurface::Wayland(surface) => Id::from_wayland_resource(surface.wl_surface()),
                 WindowSurface::X11(_) => unreachable!("Wayland branch already checked"),
@@ -1196,13 +1198,41 @@ pub fn clipped_surface_elements(
                         element_description,
                     )?));
                 } else {
-                    output.push(raw_or_color_converted(
-                        renderer,
-                        element,
-                        output_scale,
-                        None,
-                        &surface_descriptions,
-                    )?);
+                    let elem_geo = Element::geometry(&element, output_scale);
+                    let sx = output_scale.x.abs().max(0.0001) as f32;
+                    let sy = output_scale.y.abs().max(0.0001) as f32;
+                    let ex = elem_geo.loc.x as f32 / sx + output_origin.x as f32;
+                    let ey = elem_geo.loc.y as f32 / sy + output_origin.y as f32;
+                    let er = ex + elem_geo.size.w as f32 / sx;
+                    let eb = ey + elem_geo.size.h as f32 / sy;
+                    let tol = 2.0_f32;
+                    let contained_in_clip = ex >= clip.rect_precise.x - tol
+                        && ey >= clip.rect_precise.y - tol
+                        && er <= clip.rect_precise.x + clip.rect_precise.width + tol
+                        && eb <= clip.rect_precise.y + clip.rect_precise.height + tol;
+                    if contained_in_clip {
+                        let element_description =
+                            surface_descriptions.get(Element::id(&element)).copied();
+                        output.push(WindowClipElement::Clipped(ClippedSurfaceElement::new(
+                            renderer,
+                            element,
+                            output_scale,
+                            clip_scale,
+                            output_origin,
+                            clip,
+                            None,
+                            debug_label.clone(),
+                            element_description,
+                        )?));
+                    } else {
+                        output.push(raw_or_color_converted(
+                            renderer,
+                            element,
+                            output_scale,
+                            None,
+                            &surface_descriptions,
+                        )?);
+                    }
                 }
             }
             Ok(output)
