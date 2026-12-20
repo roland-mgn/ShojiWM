@@ -53,8 +53,22 @@ impl FailedFrameEvaluations {
 
     /// Note a success. `true` when it ends the last failure, so the `Frame` report can come
     /// down.
-    pub fn succeeded(&mut self, output: &str, stage: &'static str) -> bool {
-        self.0.remove(&(output.to_string(), stage)) && self.0.is_empty()
+    ///
+    /// Failures of outputs that `is_live` rejects are dropped too: an unplugged or disabled
+    /// output never renders again, so its evaluations could never succeed.
+    pub fn succeeded(
+        &mut self,
+        output: &str,
+        stage: &'static str,
+        is_live: impl Fn(&str) -> bool,
+    ) -> bool {
+        if self.0.is_empty() {
+            return false;
+        }
+        self.0.retain(|(failed_output, failed_stage)| {
+            is_live(failed_output) && !(failed_output == output && *failed_stage == stage)
+        });
+        self.0.is_empty()
     }
 
     pub fn clear(&mut self) {
@@ -302,16 +316,26 @@ mod tests {
 
     #[test]
     fn the_frame_report_ends_with_the_last_failure() {
+        let all = |_: &str| true;
         let mut failures = FailedFrameEvaluations::default();
         failures.failed("DP-2", "window decorations");
         failures.failed("HDMI-A-1", "window decorations");
         // A stage that never failed ends nothing.
-        assert!(!failures.succeeded("DP-2", "layer effects"));
+        assert!(!failures.succeeded("DP-2", "layer effects", all));
         // One output recovers; the other still fails.
-        assert!(!failures.succeeded("DP-2", "window decorations"));
-        assert!(failures.succeeded("HDMI-A-1", "window decorations"));
+        assert!(!failures.succeeded("DP-2", "window decorations", all));
+        assert!(failures.succeeded("HDMI-A-1", "window decorations", all));
         // Later successes do not report the end again.
-        assert!(!failures.succeeded("HDMI-A-1", "window decorations"));
+        assert!(!failures.succeeded("HDMI-A-1", "window decorations", all));
+    }
+
+    #[test]
+    fn a_disabled_output_does_not_hold_the_frame_report() {
+        let mut failures = FailedFrameEvaluations::default();
+        failures.failed("eDP-1", "window decorations");
+        failures.failed("DP-2", "window decorations");
+        // eDP-1 was switched off, so only DP-2 renders from here on.
+        assert!(failures.succeeded("DP-2", "window decorations", |output| output == "DP-2"));
     }
 
     #[test]

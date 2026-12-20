@@ -2348,7 +2348,12 @@ fn note_frame_evaluation(
 ) {
     match result {
         Ok(()) => {
-            if !state.failed_frame_evaluations.succeeded(output, stage) {
+            let space = &state.space;
+            let is_live = |name: &str| space.outputs().any(|live| live.name() == name);
+            if !state
+                .failed_frame_evaluations
+                .succeeded(output, stage, is_live)
+            {
                 return;
             }
             let showing_frame_error = state.config_error_report.as_ref().is_some_and(|report| {
