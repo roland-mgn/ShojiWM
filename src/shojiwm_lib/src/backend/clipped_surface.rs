@@ -1,9 +1,10 @@
 use cgmath::{ElementWise, Matrix3, Vector2, Vector3};
 use smithay::{
     backend::renderer::{
+        Texture,
         element::{
             Element, Id, Kind, RenderElement, UnderlyingStorage,
-            surface::WaylandSurfaceRenderElement,
+            surface::{WaylandSurfaceRenderElement, WaylandSurfaceTexture},
         },
         gles::{GlesError, GlesFrame, GlesRenderer, GlesTexProgram, Uniform, UniformName},
         utils::{CommitCounter, DamageSet, OpaqueRegions},
@@ -94,6 +95,193 @@ fn compute_sample_uv_compensation(
     }
 }
 
+/// Where the surface's own geometry lies in the quad that is drawn, in the
+/// quad's 0..1 coordinates: `buffer = quad * scale - offset`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SampleFit {
+    scale: [f32; 2],
+    offset: [f32; 2],
+    enabled: bool,
+}
+
+/// A forced slot larger than the client's buffer (a window that grows faster
+/// than its client draws) makes the drawn quad larger than the surface. The
+/// buffer keeps its own size in that quad, as the client drew it, and its
+/// edge texels fill the rest until a buffer of the new size arrives: mapping
+/// the quad's coordinates straight onto the buffer would stretch it.
+fn compute_sample_fit(
+    element: Rectangle<i32, Physical>,
+    drawn: Rectangle<i32, Physical>,
+    transform: Transform,
+) -> SampleFit {
+    let enabled = drawn != element
+        && transform == Transform::Normal
+        && element.size.w > 0
+        && element.size.h > 0;
+    if !enabled {
+        return SampleFit {
+            scale: [1.0, 1.0],
+            offset: [0.0, 0.0],
+            enabled: false,
+        };
+    }
+    let (width, height) = (element.size.w as f32, element.size.h as f32);
+    SampleFit {
+        scale: [drawn.size.w as f32 / width, drawn.size.h as f32 / height],
+        offset: [
+            (element.loc.x - drawn.loc.x) as f32 / width,
+            (element.loc.y - drawn.loc.y) as f32 / height,
+        ],
+        enabled: true,
+    }
+}
+
+/// Texels per logical pixel of a surface's buffer: its buffer scale, taken
+/// from the texture so that it holds whatever the transform. A solid-color
+/// buffer has no texels to align to.
+fn buffer_texel_scale(
+    inner: &WaylandSurfaceRenderElement<GlesRenderer>,
+    logical: smithay::utils::Size<i32, Logical>,
+) -> f32 {
+    let WaylandSurfaceTexture::Texture(texture) = inner.texture() else {
+        return 1.0;
+    };
+    let texels = texture.size();
+    if logical.w <= 0 || logical.h <= 0 || texels.w <= 0 || texels.h <= 0 {
+        return 1.0;
+    }
+    ((f64::from(texels.w) * f64::from(texels.h)) / (f64::from(logical.w) * f64::from(logical.h)))
+        .sqrt() as f32
+}
+
+/// Far enough outside 0..1 to leave texture coordinates unclamped.
+const UNCLAMPED: f32 = 1.0e6;
+
+/// How the drawn quad samples the buffer, per axis in texture coordinates:
+/// `v_coords * scale + offset`, moved to the centre of its texel on
+/// `snap_axes` (nearest-neighbour), then clamped to `clamp_min..clamp_max`.
+///
+/// One affine map carries both corrections, applied in this order:
+/// - the sample fit (`compute_sample_fit`): a quad larger than the surface
+///   keeps the buffer at the surface's own size;
+/// - the UV compensation (`compute_sample_uv_compensation`): a buffer a pixel
+///   or two off the surface's rounded size repeats or drops its last texel
+///   instead of being resampled.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SampleMapping {
+    scale: [f32; 2],
+    offset: [f32; 2],
+    snap_axes: [f32; 2],
+    /// The buffer's size in texels, the grid `snap_axes` snaps to.
+    texels: [f32; 2],
+    clamp_min: [f32; 2],
+    clamp_max: [f32; 2],
+}
+
+impl SampleMapping {
+    const IDENTITY: Self = Self {
+        scale: [1.0; 2],
+        offset: [0.0; 2],
+        snap_axes: [0.0; 2],
+        texels: [1.0; 2],
+        clamp_min: [-UNCLAMPED; 2],
+        clamp_max: [UNCLAMPED; 2],
+    };
+}
+
+fn compose_sample_mapping(compensation: &SampleUvCompensation, fit: &SampleFit) -> SampleMapping {
+    let mut mapping = SampleMapping::IDENTITY;
+    mapping.texels = compensation.buffer_size;
+    for axis in 0..2 {
+        let tl = f64::from(compensation.uv_tl[axis]);
+        let br = f64::from(compensation.uv_br[axis]);
+        let range = (br - tl).max(0.000001);
+        // v_coords spans tl..br over the quad. The fit moves a quad
+        // coordinate onto the surface's own 0..1 range...
+        let (fit_scale, fit_offset) = if fit.enabled {
+            (f64::from(fit.scale[axis]), f64::from(fit.offset[axis]))
+        } else {
+            (1.0, 0.0)
+        };
+        // ...which the compensation spreads over its adjusted texel span.
+        let span = if compensation.enabled {
+            f64::from(compensation.adjusted_uv_br[axis]) - tl
+        } else {
+            br - tl
+        };
+        let scale = fit_scale / range * span;
+        mapping.scale[axis] = scale as f32;
+        mapping.offset[axis] = (tl - tl * scale - fit_offset * span) as f32;
+
+        let half_texel = 0.5 / f64::from(compensation.buffer_size[axis]).max(1.0);
+        let (mut low, mut high) = (-f64::from(UNCLAMPED), f64::from(UNCLAMPED));
+        if compensation.enabled {
+            // Snapped axes stop at the first and last texel centres, as
+            // GL_CLAMP_TO_EDGE would; the others at the texture's edges.
+            let snap = f64::from(compensation.snap_axes[axis]).clamp(0.0, 1.0);
+            mapping.snap_axes[axis] = snap as f32;
+            low = half_texel * snap;
+            high = 1.0 + (br - half_texel - 1.0) * snap;
+        }
+        if fit.enabled {
+            // Past the buffer: its edge texels, not the opposite side or a
+            // blend. Clamping the range above into this one is the same as
+            // clamping by one and then the other.
+            let (edge_low, edge_high) = (tl + half_texel, br - half_texel);
+            low = low.max(edge_low).min(edge_high);
+            high = high.max(edge_low).min(edge_high);
+        }
+        mapping.clamp_min[axis] = low as f32;
+        mapping.clamp_max[axis] = high as f32;
+    }
+    mapping
+}
+
+/// The surface's damage, relative to its own geometry, as damage on the quad
+/// that is drawn, which can start before it when it also covers the client's
+/// slot. With the fit (see `compute_sample_fit`), damage that reaches an edge
+/// of the surface also reaches that edge of the quad: the rest of the quad
+/// repeats the edge texels, so they change with them.
+fn fitted_damage(
+    damage: impl IntoIterator<Item = Rectangle<i32, Physical>>,
+    element: Rectangle<i32, Physical>,
+    drawn: Rectangle<i32, Physical>,
+    fit: bool,
+) -> DamageSet<i32, Physical> {
+    // A pixel of slack: damage rounded to the physical grid may stop one short
+    // of an edge it covers, and damaging the fill once too often costs little.
+    const EDGE_SLACK: i32 = 1;
+    let offset = element.loc - drawn.loc;
+    damage
+        .into_iter()
+        .map(|rect| {
+            if !fit {
+                return Rectangle::new(rect.loc + offset, rect.size);
+            }
+            let mut left = rect.loc.x + offset.x;
+            let mut top = rect.loc.y + offset.y;
+            let mut right = rect.loc.x + rect.size.w + offset.x;
+            let mut bottom = rect.loc.y + rect.size.h + offset.y;
+            if rect.loc.x <= EDGE_SLACK {
+                left = 0;
+            }
+            if rect.loc.y <= EDGE_SLACK {
+                top = 0;
+            }
+            if rect.loc.x + rect.size.w >= element.size.w - EDGE_SLACK {
+                right = drawn.size.w;
+            }
+            if rect.loc.y + rect.size.h >= element.size.h - EDGE_SLACK {
+                bottom = drawn.size.h;
+            }
+            Rectangle::new(
+                Point::from((left, top)),
+                ((right - left).max(0), (bottom - top).max(0)).into(),
+            )
+        })
+        .collect()
+}
+
 fn union_physical_rect(
     a: Rectangle<i32, Physical>,
     b: Rectangle<i32, Physical>,
@@ -140,12 +328,10 @@ pub struct ClippedSurfaceElement {
     rect_bounds_enabled: f32,
     output_scale: f32,
     clip_scale: f32,
-    sample_uv_tl: [f32; 2],
-    sample_uv_br: [f32; 2],
-    adjusted_sample_uv_br: [f32; 2],
-    sample_buffer_size: [f32; 2],
-    sample_uv_snap_axes: [f32; 2],
-    sample_uv_compensation_enabled: f32,
+    sample_mapping: SampleMapping,
+    /// Whether the quad is larger than the surface with the buffer kept at its
+    /// own size, for `fitted_damage`.
+    sample_fit: bool,
     /// Per-surface color management, resolved once at element construction.
     /// `src_transfer == 0.0` is the untagged fast path and makes the shader
     /// skip the conversion entirely, so nothing changes for sRGB clients.
@@ -350,28 +536,28 @@ impl ClippedSurfaceElement {
                         smithay::backend::renderer::gles::UniformType::Matrix3x3,
                     ),
                     UniformName::new(
-                        "sample_uv_tl",
+                        "sample_scale",
                         smithay::backend::renderer::gles::UniformType::_2f,
                     ),
                     UniformName::new(
-                        "sample_uv_br",
+                        "sample_offset",
                         smithay::backend::renderer::gles::UniformType::_2f,
                     ),
                     UniformName::new(
-                        "adjusted_sample_uv_br",
+                        "sample_snap_axes",
                         smithay::backend::renderer::gles::UniformType::_2f,
                     ),
                     UniformName::new(
-                        "sample_buffer_size",
+                        "sample_texels",
                         smithay::backend::renderer::gles::UniformType::_2f,
                     ),
                     UniformName::new(
-                        "sample_uv_snap_axes",
+                        "sample_clamp_min",
                         smithay::backend::renderer::gles::UniformType::_2f,
                     ),
                     UniformName::new(
-                        "sample_uv_compensation_enabled",
-                        smithay::backend::renderer::gles::UniformType::_1f,
+                        "sample_clamp_max",
+                        smithay::backend::renderer::gles::UniformType::_2f,
                     ),
                     UniformName::new(
                         "src_transfer",
@@ -573,11 +759,15 @@ impl ClippedSurfaceElement {
             )
                 .into(),
         );
+        // Measured in texels: smithay's buffer size and view are logical,
+        // smaller than the buffer by its scale, which would put the texel grid
+        // the compensation snaps to (and its pixel count) off the real one.
         let buffer_size = inner.buffer_size();
-        let buffer_size = Vector2::new(buffer_size.w as f32, buffer_size.h as f32);
+        let texel_scale = buffer_texel_scale(&inner, buffer_size);
+        let buffer_size = Vector2::new(buffer_size.w as f32, buffer_size.h as f32) * texel_scale;
         let view = inner.view();
-        let src_loc = Vector2::new(view.src.loc.x as f32, view.src.loc.y as f32);
-        let src_size = Vector2::new(view.src.size.w as f32, view.src.size.h as f32);
+        let src_loc = Vector2::new(view.src.loc.x as f32, view.src.loc.y as f32) * texel_scale;
+        let src_size = Vector2::new(view.src.size.w as f32, view.src.size.h as f32) * texel_scale;
         let sampled_pixels = if src_size.x > 0.0 && src_size.y > 0.0 {
             src_size
         } else {
@@ -590,13 +780,21 @@ impl ClippedSurfaceElement {
             view.dst.w.max(0) as f32 * output_scale_x,
             view.dst.h.max(0) as f32 * output_scale_y,
         );
-        // Use the actual draw-quad size as the projection target. When
-        // forced_geometry expands the quad by 1 px beyond the viewport
-        // destination, the UV compensation must account for that extra pixel;
-        // otherwise the texture is bilinearly stretched to fill the larger
-        // quad and the surface appears blurry.
-        let projected_pixels =
-            Vector2::new(render_geometry.size.w as f32, render_geometry.size.h as f32);
+        // A quad larger than the surface keeps the buffer at the surface's own
+        // geometry (see `compute_sample_fit`): the compensation then only
+        // corrects the rounding between the buffer and that geometry. Without
+        // the fit (a transformed buffer), it projects onto the whole quad so
+        // that a quad 1 px larger repeats the last texel rather than blurring.
+        let sample_fit = compute_sample_fit(element_geometry, render_geometry, inner.transform());
+        let projected_geometry = if sample_fit.enabled {
+            element_geometry
+        } else {
+            render_geometry
+        };
+        let projected_pixels = Vector2::new(
+            projected_geometry.size.w as f32,
+            projected_geometry.size.h as f32,
+        );
         let sample_uv_compensation = compute_sample_uv_compensation(
             src_loc,
             src_size,
@@ -604,6 +802,7 @@ impl ClippedSurfaceElement {
             sampled_pixels,
             projected_pixels,
         );
+        let sample_mapping = compose_sample_mapping(&sample_uv_compensation, &sample_fit);
         if crate::env_flag!("SHOJI_GAP_DEBUG") {
             tracing::info!(
                 debug_label = ?debug_label,
@@ -629,6 +828,8 @@ impl ClippedSurfaceElement {
                 view_dst_pixels = ?view_dst_pixels,
                 projected_pixels = ?projected_pixels,
                 sample_uv_compensation = ?sample_uv_compensation,
+                sample_fit = ?sample_fit,
+                sample_mapping = ?sample_mapping,
                 render_geometry = ?render_geometry,
                 "gap debug clipped surface raw element"
             );
@@ -689,16 +890,8 @@ impl ClippedSurfaceElement {
             rect_bounds_enabled: 1.0,
             output_scale: output_scale.x as f32,
             clip_scale: clip_scale.x as f32,
-            sample_uv_tl: sample_uv_compensation.uv_tl,
-            sample_uv_br: sample_uv_compensation.uv_br,
-            adjusted_sample_uv_br: sample_uv_compensation.adjusted_uv_br,
-            sample_buffer_size: sample_uv_compensation.buffer_size,
-            sample_uv_snap_axes: sample_uv_compensation.snap_axes,
-            sample_uv_compensation_enabled: if sample_uv_compensation.enabled {
-                1.0
-            } else {
-                0.0
-            },
+            sample_mapping,
+            sample_fit: sample_fit.enabled,
             color,
         })
     }
@@ -735,12 +928,8 @@ impl ClippedSurfaceElement {
             rect_bounds_enabled: 0.0,
             output_scale,
             clip_scale: output_scale,
-            sample_uv_tl: [0.0; 2],
-            sample_uv_br: [1.0; 2],
-            adjusted_sample_uv_br: [1.0; 2],
-            sample_buffer_size: [1.0; 2],
-            sample_uv_snap_axes: [0.0; 2],
-            sample_uv_compensation_enabled: 0.0,
+            sample_mapping: SampleMapping::IDENTITY,
+            sample_fit: false,
             color,
         })
     }
@@ -852,12 +1041,7 @@ impl ClippedSurfaceElement {
                 mask_size = ?[mask_size.x, mask_size.y],
                 corner_radius = ?corner_radius,
                 input_to_local = ?input_to_local_array,
-                sample_uv_tl = ?self.sample_uv_tl,
-                sample_uv_br = ?self.sample_uv_br,
-                adjusted_sample_uv_br = ?self.adjusted_sample_uv_br,
-                sample_buffer_size = ?self.sample_buffer_size,
-                sample_uv_snap_axes = ?self.sample_uv_snap_axes,
-                sample_uv_compensation_enabled = self.sample_uv_compensation_enabled,
+                sample_mapping = ?self.sample_mapping,
                 clip_coords_at_uv_00 = ?map_uv(0.0, 0.0),
                 clip_coords_at_uv_10 = ?map_uv(1.0, 0.0),
                 clip_coords_at_uv_01 = ?map_uv(0.0, 1.0),
@@ -881,15 +1065,12 @@ impl ClippedSurfaceElement {
                     transpose: false,
                 },
             ),
-            Uniform::new("sample_uv_tl", self.sample_uv_tl),
-            Uniform::new("sample_uv_br", self.sample_uv_br),
-            Uniform::new("adjusted_sample_uv_br", self.adjusted_sample_uv_br),
-            Uniform::new("sample_buffer_size", self.sample_buffer_size),
-            Uniform::new("sample_uv_snap_axes", self.sample_uv_snap_axes),
-            Uniform::new(
-                "sample_uv_compensation_enabled",
-                self.sample_uv_compensation_enabled,
-            ),
+            Uniform::new("sample_scale", self.sample_mapping.scale),
+            Uniform::new("sample_offset", self.sample_mapping.offset),
+            Uniform::new("sample_snap_axes", self.sample_mapping.snap_axes),
+            Uniform::new("sample_texels", self.sample_mapping.texels),
+            Uniform::new("sample_clamp_min", self.sample_mapping.clamp_min),
+            Uniform::new("sample_clamp_max", self.sample_mapping.clamp_max),
         ]
         .into_iter()
         .chain(
@@ -947,17 +1128,12 @@ impl Element for ClippedSurfaceElement {
         // The surface's damage is relative to the surface; this element can start
         // before it when it also covers the client's slot.
         let damage = match &self.inner {
-            ClippedSurfaceInner::Mapped(inner) => {
-                let offset = inner.geometry(scale).loc - self.geometry.loc;
-                inner
-                    .damage_since(scale, commit)
-                    .into_iter()
-                    .map(|mut rect| {
-                        rect.loc += offset;
-                        rect
-                    })
-                    .collect::<DamageSet<i32, Physical>>()
-            }
+            ClippedSurfaceInner::Mapped(inner) => fitted_damage(
+                inner.damage_since(scale, commit),
+                inner.geometry(scale),
+                self.geometry,
+                self.sample_fit,
+            ),
         };
 
         if crate::env_flag!("SHOJI_GAP_DEBUG") {
@@ -1078,9 +1254,12 @@ impl RenderElement<GlesRenderer> for ClippedSurfaceElement {
 
 #[cfg(test)]
 mod tests {
-    use super::{color_uniforms, compute_sample_uv_compensation};
+    use super::{
+        SampleFit, SampleMapping, SampleUvCompensation, color_uniforms, compose_sample_mapping,
+        compute_sample_fit, compute_sample_uv_compensation, fitted_damage, union_physical_rect,
+    };
     use cgmath::Vector2;
-    use smithay::utils::{Logical, Physical, Point, Rectangle, Scale};
+    use smithay::utils::{Logical, Physical, Point, Rectangle, Scale, Transform};
 
     use crate::backend::visual::{
         PreciseLogicalRect, snapped_precise_logical_rect_for_element,
@@ -1170,6 +1349,272 @@ mod tests {
         assert_eq!(compensation.snap_axes, [1.0, 1.0]);
         assert!(compensation.adjusted_uv_br[0] > compensation.uv_br[0]);
         assert!(compensation.adjusted_uv_br[1] > compensation.uv_br[1]);
+    }
+
+    #[test]
+    fn no_fit_when_the_quad_is_the_surface() {
+        let geometry = Rectangle::<i32, Physical>::new(Point::from((10, 20)), (800, 600).into());
+        let fit = compute_sample_fit(geometry, geometry, Transform::Normal);
+
+        assert!(!fit.enabled);
+        assert_eq!(fit.scale, [1.0, 1.0]);
+        assert_eq!(fit.offset, [0.0, 0.0]);
+    }
+
+    #[test]
+    fn a_grown_slot_keeps_the_buffer_at_its_size() {
+        // The slot grew to 1000x750 before the client drew more than 800x600:
+        // the buffer covers the top left 0.8 x 0.8 of the quad, not all of it.
+        let element = Rectangle::<i32, Physical>::new(Point::from((10, 20)), (800, 600).into());
+        let slot = Rectangle::<i32, Physical>::new(Point::from((10, 20)), (1000, 750).into());
+        let drawn = union_physical_rect(element, slot);
+        let fit = compute_sample_fit(element, drawn, Transform::Normal);
+
+        assert!(fit.enabled);
+        assert_eq!(fit.scale, [1.25, 1.25]);
+        assert_eq!(fit.offset, [0.0, 0.0]);
+        let buffer_at = |quad: f32, axis: usize| quad * fit.scale[axis] - fit.offset[axis];
+        assert!((buffer_at(0.8, 0) - 1.0).abs() < 1e-6);
+        assert!((buffer_at(0.8, 1) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_slot_grown_up_and_left_offsets_the_buffer() {
+        // Resized from the top left edge: the slot starts 200 px before the surface.
+        let element = Rectangle::<i32, Physical>::new(Point::from((200, 100)), (800, 600).into());
+        let drawn = Rectangle::<i32, Physical>::new(Point::from((0, 0)), (1000, 700).into());
+        let fit = compute_sample_fit(element, drawn, Transform::Normal);
+
+        assert!(fit.enabled);
+        let buffer_at = |quad: f32, axis: usize| quad * fit.scale[axis] - fit.offset[axis];
+        assert!(buffer_at(0.2, 0).abs() < 1e-6);
+        assert!((buffer_at(1.0, 0) - 1.0).abs() < 1e-6);
+        assert!(buffer_at(100.0 / 700.0, 1).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_transformed_buffer_is_not_fitted() {
+        let element = Rectangle::<i32, Physical>::new(Point::from((0, 0)), (800, 600).into());
+        let drawn = Rectangle::<i32, Physical>::new(Point::from((0, 0)), (1000, 750).into());
+
+        assert!(!compute_sample_fit(element, drawn, Transform::_90).enabled);
+    }
+
+    /// GLSL `clamp`, which unlike `f64::clamp` takes a min above the max.
+    fn glsl_clamp(value: f64, low: f64, high: f64) -> f64 {
+        value.max(low).min(high)
+    }
+
+    /// The shader before the two corrections became one map: the fit, then
+    /// the compensation with its snap and clamp, then the fit's clamp.
+    fn legacy_sample(
+        v: f64,
+        axis: usize,
+        compensation: &SampleUvCompensation,
+        fit: &SampleFit,
+    ) -> f64 {
+        let tl = f64::from(compensation.uv_tl[axis]);
+        let br = f64::from(compensation.uv_br[axis]);
+        let range = (br - tl).max(0.000001);
+        let mut sample = v;
+        if fit.enabled {
+            let quad = (v - tl) / range;
+            let fitted = quad * f64::from(fit.scale[axis]) - f64::from(fit.offset[axis]);
+            sample = tl + (br - tl) * fitted;
+        }
+        let texels = f64::from(compensation.buffer_size[axis]).max(1.0);
+        let texel = 1.0 / texels;
+        if compensation.enabled {
+            let range_coords = (sample - tl) / range;
+            let adjusted = f64::from(compensation.adjusted_uv_br[axis]);
+            sample = tl + (adjusted - tl) * range_coords;
+            let index = glsl_clamp((sample * texels).floor(), 0.0, texels - 1.0);
+            let snapped = (index + 0.5) * texel;
+            let snap = f64::from(compensation.snap_axes[axis]).clamp(0.0, 1.0);
+            sample += (snapped - sample) * snap;
+            let low = texel * 0.5 * snap;
+            let high = 1.0 + (br - texel * 0.5 - 1.0) * snap;
+            sample = glsl_clamp(sample, low, high);
+        }
+        if fit.enabled {
+            sample = glsl_clamp(sample, tl + texel * 0.5, br - texel * 0.5);
+        }
+        sample
+    }
+
+    /// The shader now, from the uniforms as the GPU gets them.
+    fn mapped_sample(v: f64, axis: usize, mapping: &SampleMapping) -> f64 {
+        let texels = f64::from(mapping.texels[axis]);
+        let mut sample = v * f64::from(mapping.scale[axis]) + f64::from(mapping.offset[axis]);
+        let index = glsl_clamp((sample * texels).floor(), 0.0, texels - 1.0);
+        let snapped = (index + 0.5) / texels;
+        sample += (snapped - sample) * f64::from(mapping.snap_axes[axis]);
+        glsl_clamp(
+            sample,
+            f64::from(mapping.clamp_min[axis]),
+            f64::from(mapping.clamp_max[axis]),
+        )
+    }
+
+    #[test]
+    fn the_one_map_samples_as_the_two_corrections_did() {
+        let mut compared = 0usize;
+        let mut snapped_cases = 0usize;
+        let mut fitted_cases = 0usize;
+        for surface in [640, 999, 1500, 1919] {
+            for texel_delta in [-300, -2, -1, 0, 1, 2, 3, 300] {
+                for grown in [0, 1, 2, 57] {
+                    for grown_before in [false, true] {
+                        for crop in [0.0f32, 7.0] {
+                            for tail in [0.0f32, 3.0] {
+                                for transform in [Transform::Normal, Transform::_90] {
+                                    let element = Rectangle::<i32, Physical>::new(
+                                        Point::from((if grown_before { grown } else { 0 }, 0)),
+                                        (surface, 10).into(),
+                                    );
+                                    let drawn = Rectangle::<i32, Physical>::new(
+                                        Point::from((0, 0)),
+                                        (surface + grown, 10).into(),
+                                    );
+                                    let fit = compute_sample_fit(element, drawn, transform);
+                                    let projected = if fit.enabled { element } else { drawn };
+                                    let texels = (surface + texel_delta) as f32;
+                                    let compensation = compute_sample_uv_compensation(
+                                        Vector2::new(crop, 0.0),
+                                        Vector2::new(texels, 10.0),
+                                        Vector2::new(texels + crop + tail, 10.0),
+                                        Vector2::new(texels, 10.0),
+                                        Vector2::new(
+                                            projected.size.w as f32,
+                                            projected.size.h as f32,
+                                        ),
+                                    );
+                                    let mapping = compose_sample_mapping(&compensation, &fit);
+                                    snapped_cases += usize::from(compensation.snap_axes[0] > 0.5);
+                                    fitted_cases += usize::from(fit.enabled);
+                                    let tl = f64::from(compensation.uv_tl[0]);
+                                    let br = f64::from(compensation.uv_br[0]);
+                                    let buffer = f64::from(compensation.buffer_size[0]);
+                                    let quad = f64::from(drawn.size.w);
+                                    for pixel in 0..drawn.size.w {
+                                        let u = (f64::from(pixel) + 0.5) / quad;
+                                        let v = tl + u * (br - tl);
+                                        let legacy = legacy_sample(v, 0, &compensation, &fit);
+                                        let mapped = mapped_sample(v, 0, &mapping);
+                                        assert!(
+                                            ((legacy - mapped) * buffer).abs() < 1e-3,
+                                            "surface {surface} texels {texels} grown {grown} \
+                                             before {grown_before} crop {crop} tail {tail} \
+                                             {transform:?} pixel {pixel}: legacy texel {} \
+                                             mapped texel {}",
+                                            legacy * buffer,
+                                            mapped * buffer,
+                                        );
+                                        compared += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // The grid reaches every branch: snapped, fitted, and neither.
+        assert!(compared > 1_000_000);
+        assert!(snapped_cases > 0);
+        assert!(fitted_cases > 0);
+    }
+
+    #[test]
+    fn a_scale_2_buffer_clamps_half_a_real_texel_in() {
+        // 800 logical px measured in texels at scale 2: 1600. Half a logical
+        // pixel would clamp a whole texel in and blend the outermost two.
+        let element = Rectangle::<i32, Physical>::new(Point::from((0, 0)), (1600, 1200).into());
+        let drawn = Rectangle::<i32, Physical>::new(Point::from((0, 0)), (2000, 1500).into());
+        let fit = compute_sample_fit(element, drawn, Transform::Normal);
+        let compensation = compute_sample_uv_compensation(
+            Vector2::new(0.0, 0.0),
+            Vector2::new(1600.0, 1200.0),
+            Vector2::new(1600.0, 1200.0),
+            Vector2::new(1600.0, 1200.0),
+            Vector2::new(1600.0, 1200.0),
+        );
+        let mapping = compose_sample_mapping(&compensation, &fit);
+
+        assert_eq!(mapping.clamp_min, [0.5 / 1600.0, 0.5 / 1200.0]);
+        assert_eq!(mapping.clamp_max, [1.0 - 0.5 / 1600.0, 1.0 - 0.5 / 1200.0]);
+    }
+
+    #[test]
+    fn a_scale_2_buffer_a_pixel_off_snaps_to_its_texels() {
+        // At scale 2 the texel count, not the logical width, meets the pixels:
+        // 1600 texels on 1601 px repeat the last texel rather than resample.
+        let compensation = compute_sample_uv_compensation(
+            Vector2::new(0.0, 0.0),
+            Vector2::new(1600.0, 1200.0),
+            Vector2::new(1600.0, 1200.0),
+            Vector2::new(1600.0, 1200.0),
+            Vector2::new(1601.0, 1200.0),
+        );
+
+        assert!(compensation.enabled);
+        assert_eq!(compensation.snap_axes, [1.0, 0.0]);
+        assert_eq!(compensation.buffer_size, [1600.0, 1200.0]);
+    }
+
+    #[test]
+    fn the_identity_map_leaves_coordinates_alone() {
+        let mapping = SampleMapping::IDENTITY;
+        for v in [0.0, 0.25, 0.999, -0.5, 1.5] {
+            assert_eq!(mapped_sample(v, 0, &mapping), v);
+        }
+    }
+
+    #[test]
+    fn damage_on_the_surface_moves_into_the_quad() {
+        // Grown up and left: the surface starts 200 x 100 px into the quad.
+        let element = Rectangle::<i32, Physical>::new(Point::from((200, 100)), (800, 600).into());
+        let drawn = Rectangle::<i32, Physical>::new(Point::from((0, 0)), (1000, 700).into());
+        let inside = Rectangle::<i32, Physical>::new(Point::from((10, 20)), (30, 40).into());
+
+        let damage = fitted_damage([inside], element, drawn, true);
+
+        assert_eq!(
+            damage.to_vec(),
+            vec![Rectangle::new(Point::from((210, 120)), (30, 40).into())]
+        );
+    }
+
+    #[test]
+    fn damage_on_an_edge_reaches_the_fill_beyond_it() {
+        let element = Rectangle::<i32, Physical>::new(Point::from((200, 100)), (800, 600).into());
+        let drawn = Rectangle::<i32, Physical>::new(Point::from((0, 0)), (1100, 800).into());
+        // The top left corner and the bottom right corner of the surface.
+        let top_left = Rectangle::<i32, Physical>::new(Point::from((0, 0)), (50, 50).into());
+        let bottom_right =
+            Rectangle::<i32, Physical>::new(Point::from((750, 550)), (50, 50).into());
+
+        let damage = fitted_damage([top_left, bottom_right], element, drawn, true);
+
+        assert_eq!(
+            damage.to_vec(),
+            vec![
+                Rectangle::new(Point::from((0, 0)), (250, 150).into()),
+                Rectangle::new(Point::from((950, 650)), (150, 150).into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn without_the_fit_damage_is_only_moved() {
+        // A transformed buffer is stretched over the quad, not fitted: no fill.
+        let element = Rectangle::<i32, Physical>::new(Point::from((0, 0)), (800, 600).into());
+        let drawn = Rectangle::<i32, Physical>::new(Point::from((0, 0)), (1000, 750).into());
+        let edge = Rectangle::<i32, Physical>::new(Point::from((750, 0)), (50, 50).into());
+
+        let damage = fitted_damage([edge], element, drawn, false);
+
+        assert_eq!(damage.to_vec(), vec![edge]);
     }
 
     #[test]

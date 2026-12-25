@@ -176,6 +176,15 @@ pub struct RuntimeGestureSwipeState {
     pub grabbed: bool,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct RuntimeGesturePinchState {
+    pub fingers: u32,
+    /// The last scale reported.
+    pub scale: f64,
+    /// Began while an input grab was held: the whole gesture goes to the grab.
+    pub grabbed: bool,
+}
+
 /// Per-surface marker tracking whether we have already reinterpreted the cursor
 /// hotspot for an oversized cursor buffer (Xwayland HiDPI workaround). Reset in
 /// `SeatHandler::cursor_image` whenever a new cursor surface is set, applied at
@@ -400,7 +409,7 @@ pub struct ShojiWM {
     /// `layer_runtime_id`. A commit that moves or resizes the surface damages both
     /// rects instead of just what the client damaged.
     pub layer_source_rects: HashMap<String, LogicalRect>,
-    pub pending_decoration_damage: Vec<LogicalRect>,
+    pub pending_decoration_damage: crate::backend::damage::PendingDamage,
     pub config_runtime: RuntimeHandle,
     pub dmabuf_state: DmabufState,
     pub dmabuf_global: Option<DmabufGlobal>,
@@ -502,6 +511,9 @@ pub struct ShojiWM {
     pub managed_window_animations: HashMap<String, BTreeMap<String, ActiveManagedWindowAnimation>>,
     pub managed_window_animation_sequence: u64,
     pub runtime_output_configs: std::collections::BTreeMap<String, RuntimeOutputConfig>,
+    /// The output kept on although the display config extends none of the connected
+    /// ones, so there is always a screen to work on. Treated as extended everywhere.
+    pub runtime_kept_output: Option<String>,
     pub runtime_process_config_generation: u64,
     pub runtime_process_supervision_enabled: bool,
     pub runtime_process_entries: BTreeMap<String, RuntimeProcessEntry>,
@@ -554,14 +566,18 @@ pub struct ShojiWM {
     pub pointer_dispatch: crate::pointer_dispatch::PointerDispatchQueue,
     pub runtime_gesture_swipe_enabled: bool,
     pub runtime_gesture_swipe_async_enabled: bool,
-    /// The config listens to touchpad pinches; the fingers of the one in
-    /// progress.
+    /// The config listens to touchpad pinches.
+    pub runtime_gesture_pinch_enabled: bool,
     pub runtime_gesture_pinch_async_enabled: bool,
-    pub runtime_gesture_pinch_fingers: u32,
+    /// The pinch in progress.
+    pub runtime_gesture_pinch: Option<RuntimeGesturePinchState>,
     /// The config listens to drag and drop (`COMPOSITOR.dnd.event.onStart`).
     pub runtime_dnd_enabled: bool,
     /// The config answers screen-sharing source picks (`COMPOSITOR.portal.onSourcePick`).
     pub runtime_source_pick_enabled: bool,
+    /// `COMPOSITOR.portal.screencast`'s `maxFps`; the portal asks for it when a
+    /// screencast starts.
+    pub runtime_screencast_max_fps: crate::source_pick::ScreencastMaxFps,
     /// Source picks the config has not answered yet, by id.
     pub pending_source_picks: HashMap<u64, crate::source_pick::PendingSourcePick>,
     /// The drag in progress and the drag views the config shows.
@@ -572,6 +588,8 @@ pub struct ShojiWM {
     /// A key the grab took inside the keyboard filter, dispatched right after.
     pub pending_input_grab_key_event: Option<crate::runtime_input_grab::InputGrabEventSnapshot>,
     pub current_keyboard_modifiers: ModifiersState,
+    /// `keyboard.numLock`: the startup state and its state file.
+    pub num_lock: crate::num_lock::NumLockState,
     pub consumed_pointer_buttons: HashSet<(String, u32)>,
     pub modifier_tap: crate::modifier_tap::ModifierTapTracker,
     pub pending_tap_binding_ids: Vec<String>,
@@ -1798,7 +1816,13 @@ impl ShojiWM {
         // Notify clients that we have a keyboard, for the sake of the example we assume that keyboard is always present.
         // You may want to track keyboard hot-plug in real compositor.
         // Delay 200 ms, rate 25 Hz, as `keyboard_repeat_info` starts out.
-        seat.add_keyboard(Default::default(), 200, 25).unwrap();
+        seat.add_keyboard_with_context_flags(
+            Default::default(),
+            200,
+            25,
+            crate::gpu_priority::xkb_context_flags(),
+        )
+        .unwrap();
 
         // Notify clients that we have a pointer (mouse)
         // Here we assume that there is always pointer plugged in
@@ -1981,7 +2005,7 @@ impl ShojiWM {
             lower_layer_source_damage: Vec::new(),
             upper_layer_source_damage: Vec::new(),
             layer_source_rects: HashMap::new(),
-            pending_decoration_damage: Vec::new(),
+            pending_decoration_damage: Default::default(),
             config_runtime,
             dmabuf_state: DmabufState::new(),
             dmabuf_global: None,
@@ -2025,6 +2049,7 @@ impl ShojiWM {
             managed_window_animations: Default::default(),
             managed_window_animation_sequence: 0,
             runtime_output_configs: Default::default(),
+            runtime_kept_output: None,
             runtime_process_config_generation: 0,
             runtime_process_supervision_enabled: false,
             runtime_process_entries: Default::default(),
@@ -2059,16 +2084,19 @@ impl ShojiWM {
             pointer_dispatch: Default::default(),
             runtime_gesture_swipe_enabled: false,
             runtime_gesture_swipe_async_enabled: false,
+            runtime_gesture_pinch_enabled: false,
             runtime_gesture_pinch_async_enabled: false,
-            runtime_gesture_pinch_fingers: 0,
+            runtime_gesture_pinch: None,
             runtime_dnd_enabled: false,
             runtime_source_pick_enabled: false,
+            runtime_screencast_max_fps: Default::default(),
             pending_source_picks: HashMap::new(),
             dnd: Default::default(),
             runtime_gesture_swipe: None,
             runtime_input_grab: None,
             pending_input_grab_key_event: None,
             current_keyboard_modifiers: ModifiersState::default(),
+            num_lock: Default::default(),
             consumed_pointer_buttons: HashSet::new(),
             modifier_tap: Default::default(),
             pending_tap_binding_ids: Vec::new(),
@@ -3762,6 +3790,9 @@ impl ShojiWM {
     }
 
     fn runtime_output_mode_setting(&self, output_name: &str) -> RuntimeOutputMode {
+        if self.runtime_kept_output.as_deref() == Some(output_name) {
+            return RuntimeOutputMode::Extend;
+        }
         self.runtime_output_configs
             .get(output_name)
             .map(RuntimeOutputConfig::mode)
@@ -3895,6 +3926,8 @@ impl ShojiWM {
     }
 
     pub fn apply_runtime_display_configuration(&mut self) {
+        // Decided anew below, from what the config itself says.
+        self.runtime_kept_output = None;
         let outputs = self.runtime_connected_outputs();
         if outputs.is_empty() {
             return;
@@ -3910,14 +3943,19 @@ impl ShojiWM {
             })
             .map(|output| output.name())
             .collect::<std::collections::BTreeSet<_>>();
+        // Nobody sees a headless output, so one with a connector goes first.
         if extend_output_names.is_empty()
-            && let Some(output) = outputs.first()
+            && let Some(output) = outputs
+                .iter()
+                .find(|output| self.headless_output_index(&output.name()).is_none())
+                .or(outputs.first())
         {
             warn!(
                 output = %output.name(),
                 "runtime display config disabled every output; keeping one output extended"
             );
             extend_output_names.insert(output.name());
+            self.runtime_kept_output = Some(output.name());
         }
 
         let mut target_modes = std::collections::BTreeMap::new();
@@ -4122,7 +4160,7 @@ impl ShojiWM {
 
         for output in self.space.outputs() {
             if let Some(geometry) = self.space.output_geometry(output) {
-                self.pending_decoration_damage.push(LogicalRect::new(
+                self.pending_decoration_damage.add(LogicalRect::new(
                     geometry.loc.x,
                     geometry.loc.y,
                     geometry.size.w,
@@ -4299,6 +4337,7 @@ impl ShojiWM {
     pub fn apply_runtime_event_config_update(&mut self, update: RuntimeEventConfigUpdate) {
         self.runtime_dnd_enabled = update.dnd;
         self.runtime_source_pick_enabled = update.source_pick;
+        self.runtime_screencast_max_fps = update.screencast_max_fps;
         if !update.source_pick {
             self.abandon_source_picks();
         }
@@ -4306,6 +4345,7 @@ impl ShojiWM {
         self.runtime_pointer_move_async_enabled = update.pointer_move_async;
         self.runtime_gesture_swipe_enabled = update.gesture_swipe;
         self.runtime_gesture_swipe_async_enabled = update.gesture_swipe_async;
+        self.runtime_gesture_pinch_enabled = update.gesture_pinch;
         self.runtime_gesture_pinch_async_enabled = update.gesture_pinch_async;
     }
 

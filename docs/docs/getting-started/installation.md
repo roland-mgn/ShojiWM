@@ -94,6 +94,8 @@ directories. It performs the following:
   Node.js is not required at runtime.
 - Installs the compositor to `/usr/bin/shoji_wm` and the runtime to
   `/usr/lib/shojiwm`.
+- Gives the compositor the **`CAP_SYS_NICE`** capability, see
+  [GPU and CPU priority](#gpu-and-cpu-priority).
 - Creates a **default user config** at `~/.config/shojiwm` (an existing config is
   left untouched).
 - Registers a **Wayland session entry**, so **ShojiWM appears in your login
@@ -113,6 +115,26 @@ is never in the picture. Colour picking (`PickColor`) is not implemented.
 
 xdg-desktop-portal (checked with 1.22) only offers screenshots when an Access
 portal is available too; the gtk default above provides it.
+
+### GPU and CPU priority
+
+ShojiWM asks the GPU driver to run its work ahead of its clients', so that a busy
+application does not make it drop frames. Linux only allows that with the
+`CAP_SYS_NICE` capability (always on Intel; it depends on the driver elsewhere).
+`install.sh` sets it on `/usr/bin/shoji_wm`, and the NixOS module starts the session
+through a wrapper that has it (`programs.shojiwm.capSysNice`, on by default).
+
+With the same capability the main thread and the thread your config runs on get the
+lowest real-time CPU priority (`SCHED_RR`), so that they do not have to wait for a CPU
+while an application starts up. A config that computes for long then holds one CPU
+core for itself; set `SHOJI_REALTIME=0` in ShojiWM's environment to go without.
+
+Programs started from ShojiWM do not get the capability. It does belong to the
+installed program, though, so any local user who can run that can use it to raise
+scheduling priorities. To do without it, run `sudo setcap -r /usr/bin/shoji_wm`
+(the next install sets it again), or set `programs.shojiwm.capSysNice = false`.
+ShojiWM then works as before. The log says at startup whether it had the capability
+(search for `CAP_SYS_NICE`).
 
 ### Install options
 
@@ -290,7 +312,7 @@ Where your flake inputs include the package, for example:
 ## Running
 
 - **From your login manager:** choose **ShojiWM** as the session and log in.
-- **From a TTY:** run `shoji_wm --tty`.
+- **From a TTY:** run `shojiwm-session`, or `shoji_wm --tty` where it is not installed.
 - **Development (nested window):** run `cargo run --release -p shoji_wm -- --dev`
   from the source tree — handy for iterating without leaving your current session.
 

@@ -775,6 +775,16 @@ export type ShaderUniformMap = Record<string, ShaderUniformValue>;
 export interface BackdropBlurOptions {
   radius?: number;
   passes?: number;
+  /**
+   * Resolution the blur is processed at, relative to its input. Defaults to
+   * `1`; clamped to `0.1`–`1`. `0.5` is much cheaper on the GPU and looks
+   * nearly the same. The width of the blur does not depend on it, and other
+   * pipeline stages still run at full resolution.
+   * ブラーを処理する解像度の入力に対する比率。既定値は `1` で、`0.1`〜`1` に
+   * 制限されます。`0.5` は見た目をほぼ保ったまま GPU 負荷を大きく減らします。
+   * ブラーの幅は変わらず、他のステージは等倍のまま実行されます。
+   */
+  scale?: number;
 }
 
 export interface ShaderModuleHandle {
@@ -868,6 +878,7 @@ export interface DualKawaseBlurStageHandle {
   kind: "dual-kawase-blur";
   radius?: number;
   passes?: number;
+  scale?: number;
 }
 
 export interface SaveStageHandle {
@@ -951,6 +962,37 @@ export type EffectStageHandle =
  */
 export type EffectAlphaMode = "opaque" | "preserve";
 
+/**
+ * How freely ShojiWM may process a pipeline in fewer steps than written. `"auto"`, also the
+ * default, does so only where the result stays the same apart from rounding.
+ * パイプラインを、書かれているより少ない手順で処理してよいかの指定です。`"auto"`（省略時も
+ * 同じ）では、丸め誤差を除いて結果が変わらない場合に限り適用されます。
+ */
+export interface EffectOptimizeOptions {
+  /**
+   * Whether a `shaderStage` right after a `dualKawaseBlur` with a reduced `scale` may get the
+   * blur's small texture as `tex`, instead of one scaled back up to full resolution first. The
+   * stage still draws every pixel, so masks and shapes in it stay as sharp.
+   *
+   * - `"auto"` (default): used when the shader only reads `tex` as
+   *   `texture2D(tex, effect.texture_uv)`, which gives the same colors either way.
+   * - `true`: used for any shader. One that reads `tex` at other coordinates, such as a
+   *   distortion, may come out very slightly different.
+   * - `false`: never used.
+   *
+   * `scale` を下げた `dualKawaseBlur` の直後の `shaderStage` に、フル解像度へ拡大し直した
+   * 画像ではなく、ブラーの小さい画像をそのまま `tex` として渡してよいかどうかです。
+   * ステージ自体は全ピクセルを描くので、マスクや図形の輪郭は粗くなりません。
+   *
+   * - `"auto"`（デフォルト）: シェーダーが `tex` を `texture2D(tex, effect.texture_uv)` の形だけで読む場合に
+   *   使います。この場合、どちらの方法でも同じ色になります。
+   * - `true`: どのシェーダーでも使います。歪みのように `tex` を別の座標で読むシェーダーでは、
+   *   結果がごくわずかに変わることがあります。
+   * - `false`: 使いません。
+   */
+  lowResolutionInput?: boolean | "auto";
+}
+
 export interface CompiledEffectHandle {
   kind: "compiled-effect";
   input: EffectInputHandle;
@@ -964,6 +1006,8 @@ export interface CompiledEffectHandle {
   pipeline: EffectStageHandle[];
   /** Output alpha handling. Defaults to `"opaque"`. See {@link EffectAlphaMode}. */
   alpha?: EffectAlphaMode;
+  /** See {@link EffectOptimizeOptions}. */
+  optimize?: EffectOptimizeOptions;
 }
 
 export interface WindowSourceHandle {
@@ -2350,6 +2394,24 @@ export type SourcePickHandler = (
 ) => SourcePickAnswer | Promise<SourcePickAnswer>;
 
 /**
+ * How often a screencast captures the screen.
+ * 画面共有・録画で画面を取り込む頻度です。
+ *
+ * - `"auto"`: the rate the app asks for (OBS asks for its own FPS setting), or
+ *   every refresh when it names none.
+ *   アプリが求めるレート（OBS なら OBS の FPS 設定）。指定がなければ毎リフレッシュ。
+ * - `"max"`: every refresh, even if the app then drops most of the frames.
+ *   毎リフレッシュ。アプリが使わないフレームも取り込みます。
+ */
+export type ScreencastMaxFps = "auto" | "max";
+
+/** `COMPOSITOR.portal.screencast`. */
+export interface ScreencastOptions {
+  /** Default `"auto"`. 既定は `"auto"` です。 */
+  maxFps?: ScreencastMaxFps;
+}
+
+/**
  * The xdg-desktop-portal backend's questions, answered by the config.
  * xdg-desktop-portal バックエンドからの問い合わせに設定側で答えます。
  */
@@ -2392,6 +2454,19 @@ export interface PortalController {
     request: SourcePickRequest,
     context?: SourcePickContext,
   ): Promise<SourcePickAnswer>;
+  /**
+   * How screencasts capture. Assign a new object to change it; a running
+   * screencast keeps the value it started with.
+   * 画面共有・録画の取り込み方です。変更するには新しいオブジェクトを代入します。
+   * すでに始まっているものは、開始時の値のまま続きます。
+   *
+   * @example
+   * ```ts
+   * COMPOSITOR.portal.screencast = { maxFps: "auto" };
+   * ```
+   */
+  get screencast(): Readonly<ScreencastOptions>;
+  set screencast(options: ScreencastOptions);
 }
 
 export type KeyBindingEventPhase = "press" | "release";
@@ -2690,6 +2765,7 @@ export type InputMotionSpace = "logical" | "physical";
 export type InputClickMethod = "buttonAreas" | "clickfinger";
 export type InputScrollMethod = "none" | "twoFinger" | "edge" | "onButtonDown";
 export type InputTapButtonMap = "leftRightMiddle" | "leftMiddleRight";
+export type KeyboardNumLock = "on" | "off" | "restore";
 
 export interface KeyboardInputConfig {
   repeatRate?: number;
@@ -2699,6 +2775,23 @@ export interface KeyboardInputConfig {
   layout?: string;
   variant?: string;
   options?: string;
+  /**
+   * Num Lock state at session start. Set once per session, when a config
+   * with it is first applied: later reloads and new keyboards do not undo a
+   * toggle made with the key. `"restore"` starts with the state the previous
+   * session ended with, saved in `$XDG_STATE_HOME/shoji_wm/num-lock`.
+   * Read from `input.global` only: all keyboards share one Num Lock state.
+   * Unset: the session starts with Num Lock off. Either way Caps Lock and
+   * Num Lock stay as they are when the keymap changes.
+   * セッション開始時の Num Lock の状態です。この設定を含む config を最初に適用したときに
+   * セッションごとに1回だけ設定し、その後の再読み込みやキーボードの追加ではキーで切り替えた
+   * 状態を戻しません。`"restore"` は前回のセッション終了時の状態
+   * （`$XDG_STATE_HOME/shoji_wm/num-lock` に保存）で開始します。
+   * すべてのキーボードが1つの Num Lock の状態を共有するため、`input.global` の値だけを
+   * 読み取ります。未指定の場合、セッションは Num Lock がオフで始まります。どちらの場合も、
+   * キーマップが変わっても Caps Lock と Num Lock はそのまま残ります。
+   */
+  numLock?: KeyboardNumLock;
 }
 
 export interface PointerInputConfig {
@@ -2829,12 +2922,12 @@ export interface InputController {
    */
   reconfigure(): void;
   /**
-   * Take all keyboard, pointer button, scroll and swipe input until the
+   * Take all keyboard, pointer button, scroll, swipe and pinch input until the
    * returned grab is released, for modal UIs drawn by the compositor (a
    * window switcher). Clients lose the pointer meanwhile; the cursor still
    * moves. Key bindings do not fire while a grab is held. The compositor ends
    * the grab itself (`onCancel`) when the screen locks or a handler throws.
-   * 返り値のグラブを解放するまで、キーボード・ポインタボタン・スクロール・スワイプの
+   * 返り値のグラブを解放するまで、キーボード・ポインタボタン・スクロール・スワイプ・ピンチの
    * 入力をすべて受け取ります（ウィンドウスイッチャーなどのモーダル UI 用）。
    * その間クライアントはポインタを失い、キーバインドは発火しません。
    *

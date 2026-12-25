@@ -30,6 +30,7 @@ pub mod color;
 pub mod config;
 pub mod config_error;
 pub mod control_socket;
+pub mod cpu_priority;
 pub mod cursor;
 pub mod debug_backtrace;
 pub mod dnd;
@@ -38,6 +39,7 @@ pub mod foreign_toplevel;
 pub mod frame_pacing;
 pub mod gamma_control;
 pub mod gpu;
+mod gpu_priority;
 pub mod grabs;
 pub mod handlers;
 pub mod headless_output;
@@ -47,6 +49,7 @@ pub mod keyboard_layout;
 pub mod lid_switch;
 pub mod log_rate_limit;
 pub mod modifier_tap;
+pub mod num_lock;
 pub mod output_power;
 pub mod plasma_virtual_desktop;
 pub mod plasma_window_management;
@@ -94,6 +97,10 @@ static GLOBAL: MiMalloc = MiMalloc;
 /// Every binary accepts the same common options (see
 /// [`runtime_api::cli`]) plus whatever its launcher declares.
 pub fn run(launcher: impl RuntimeLauncher + 'static) -> ExitCode {
+    // Both before any thread starts.
+    gpu_priority::init();
+    gpu_priority::restore_saved_environment();
+
     let args = CommonArgs::from_env(launcher.extra_args());
     if args.help {
         let binary = std::env::args()
@@ -158,6 +165,7 @@ fn run_with_args(
 
     info!(?backend, runtime = launcher.name(), "starting shoji_wm");
     let boot = RuntimeBoot::new(launcher, &args);
+    cpu_priority::raise_current_thread("main");
     let result = backend.run(boot);
     profiler::dump_if_enabled("shutdown");
     if let Err(error) = &result {

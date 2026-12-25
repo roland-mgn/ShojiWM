@@ -690,6 +690,19 @@ impl CompositorHandler for ShojiWM {
             window.on_commit();
             // Before the snapshot below, which derives the window position from the location.
             self.keep_client_origin_across_geometry_change(&window);
+            // A toplevel is announced on the foreign-toplevel protocols once it has a buffer,
+            // not when its role is made: one that never shows anything (started hidden) is no
+            // window for a taskbar. Once announced, a commit costs no buffer lookup.
+            if !self.foreign_toplevel_installed(&window)
+                && let Some(toplevel) = window.toplevel()
+                && smithay::backend::renderer::utils::with_renderer_surface_state(
+                    toplevel.wl_surface(),
+                    |state| state.buffer().is_some(),
+                )
+                .unwrap_or(false)
+            {
+                self.install_foreign_toplevel(&window);
+            }
             // Title / app_id may have changed via xdg_toplevel set_title /
             // set_app_id between commits. sync_foreign_toplevel short-circuits
             // when nothing changed so this is cheap.
@@ -805,15 +818,18 @@ impl CompositorHandler for ShojiWM {
                                 rect,
                             }),
                     );
-                // The surface elements carry the commit's own damage; repainting the
-                // whole frame here would redraw the window, and any blur under or over
-                // it, for every frame the client draws. Composition targets still
-                // take the whole frame.
+                // The surface elements carry the commit's own damage, in the output's frame
+                // and in composition textures alike; repainting the whole window here would
+                // redraw it, and any blur under or over it, for every frame the client
+                // draws. Only a scaled window in a texture is drawn from a snapshot, which
+                // does not report what changed in it.
                 if self.window_drawn_by_composition(&window)
                     && let Some(decoration) = self.window_decorations.get(&window)
+                    && (decoration.visual_transform.scale_x != 1.0
+                        || decoration.visual_transform.scale_y != 1.0)
                 {
                     self.pending_decoration_damage
-                        .push(decoration.layout.root.rect);
+                        .add_window(&snapshot.id, decoration.layout.root.rect);
                 }
                 if let Some(top) = window.toplevel() {
                     debug!(surface = ?top.wl_surface().id(), "toplevel commit matched mapped window");

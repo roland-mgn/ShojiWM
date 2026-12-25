@@ -47,6 +47,8 @@ pub struct ActiveVirtualKeymap {
     keymap_serial: u64,
     session_keymap: xkb::Keymap,
     session_layout: xkb::LayoutIndex,
+    /// The session's Caps Lock and Num Lock, put back with its keymap.
+    pub(crate) session_locks: crate::keyboard_layout::KeyboardLocksSnapshot,
 }
 
 impl ShojiWM {
@@ -67,6 +69,9 @@ impl ShojiWM {
         let Some(seat_keyboard) = self.seat.get_keyboard() else {
             return false;
         };
+        let Some(session_locks) = self.session_locks() else {
+            return false;
+        };
         let session = match self.active_virtual_keymap.take() {
             Some(active) => (active.session_keymap, active.session_layout),
             None => seat_keyboard.with_xkb_state(self, |context| {
@@ -85,6 +90,7 @@ impl ShojiWM {
             keymap_serial: serial,
             session_keymap: session.0,
             session_layout: session.1,
+            session_locks,
         });
         true
     }
@@ -111,6 +117,8 @@ impl ShojiWM {
         });
         self.set_keyboard_modifiers(seat_keyboard.modifier_state());
         self.run_pending_modifier_bindings();
+        // The session keymap came back with a new xkb state and no lock set.
+        self.keep_locks_after_keymap_change(Some(active.session_locks));
     }
 
     /// Whether the seat runs a virtual keyboard's keymap, whose layout is not

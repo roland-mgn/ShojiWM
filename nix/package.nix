@@ -3,7 +3,7 @@
   stdenvNoCC,
   callPackage,
   rustPlatform,
-  makeWrapper,
+  makeBinaryWrapper,
   clang,
   llvmPackages,
   libclang ? llvmPackages.libclang,
@@ -24,9 +24,6 @@
   libdrm,
   lcms2,
   libdisplay-info,
-  # libdisplay-info-sys 0.3 only accepts libdisplay-info < 0.4; nixpkgs keeps 0.3
-  # as libdisplay-info_0_3 since libdisplay-info moved to 0.4.
-  libdisplay-info_0_3 ? libdisplay-info,
   dbus,
   xorg ? { },
   libxcb ? xorg.libxcb,
@@ -133,7 +130,9 @@ rustPlatform.buildRustPackage {
 
   nativeBuildInputs = [
     clang
-    makeWrapper
+    # Compiled wrappers: the NixOS module starts bin/shoji_wm with a capability, and
+    # security.wrappers refuses scripts, which environment variables can hijack.
+    makeBinaryWrapper
     pkg-config
   ];
 
@@ -156,7 +155,7 @@ rustPlatform.buildRustPackage {
     pipewire
     libdrm
     lcms2
-    libdisplay-info_0_3
+    libdisplay-info
   ];
 
   cargoBuildFlags = [
