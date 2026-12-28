@@ -1133,6 +1133,7 @@ impl crate::protocols::color_management::ColorManagementHandler for ShojiWM {
 
 crate::delegate_screencopy!(ShojiWM);
 crate::delegate_hyprland_toplevel_export!(ShojiWM);
+crate::delegate_liquid_glass!(ShojiWM);
 crate::delegate_tearing_control!(ShojiWM);
 crate::delegate_output_power!(ShojiWM);
 crate::delegate_gamma_control!(ShojiWM);

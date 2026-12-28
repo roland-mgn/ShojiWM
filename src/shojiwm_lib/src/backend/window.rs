@@ -705,6 +705,49 @@ pub fn protocol_background_effect_rects_for_popup(
     .collect()
 }
 
+pub fn has_liquid_glass(window: &Window) -> bool {
+    crate::liquid_glass::protocol::any()
+        && match window.underlying_surface() {
+            WindowSurface::Wayland(toplevel) => {
+                crate::liquid_glass::render::has_glass(toplevel.wl_surface())
+            }
+            _ => false,
+        }
+}
+
+/// The elements of a window with the liquid glass of its surfaces among them, each under its own surface.
+pub fn with_liquid_glass<E: smithay::backend::renderer::element::Element>(
+    window: &Window,
+    renderer: &mut GlesRenderer,
+    elements: Vec<E>,
+    output: &str,
+    scale: Scale<f64>,
+    alpha: f32,
+    wrap: impl FnMut(crate::backend::shader_effect::StableBackdropFramebufferElement) -> E,
+) -> Vec<E> {
+    if !crate::liquid_glass::protocol::any() {
+        return elements;
+    }
+    let WindowSurface::Wayland(toplevel) = window.underlying_surface() else {
+        return elements;
+    };
+    let surface = toplevel.wl_surface();
+    let app = with_states(surface, |states| {
+        let role = states.data_map.get::<XdgToplevelSurfaceData>()?.lock().ok()?;
+        role.app_id.clone()
+    });
+    crate::liquid_glass::render::with_glass(
+        renderer,
+        surface,
+        app.as_deref(),
+        elements,
+        output,
+        scale,
+        alpha,
+        wrap,
+    )
+}
+
 pub fn surface_elements<R>(
     window: &Window,
     renderer: &mut R,

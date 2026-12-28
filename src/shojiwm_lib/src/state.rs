@@ -353,6 +353,7 @@ pub struct ShojiWM {
     pub image_copy_capture_pending: Vec<crate::backend::image_copy_capture_render::PendingCapture>,
     pub hyprland_toplevel_export_state:
         crate::protocols::hyprland_toplevel_export::HyprlandToplevelExportState,
+    pub liquid_glass_state: crate::liquid_glass::protocol::LiquidGlassState,
     pub single_pixel_buffer_state: SinglePixelBufferState,
     pub alpha_modifier_state: smithay::wayland::alpha_modifier::AlphaModifierState,
     pub fixes_state: FixesState,
@@ -1783,6 +1784,8 @@ impl ShojiWM {
             crate::protocols::hyprland_toplevel_export::HyprlandToplevelExportState::new::<Self>(
                 &dh,
             );
+        let liquid_glass_state =
+            crate::liquid_glass::protocol::LiquidGlassState::new::<Self>(&dh);
         let idle_notifier_state = IdleNotifierState::new(&dh, event_loop.handle());
         let idle_inhibit_manager_state = IdleInhibitManagerState::new::<Self>(&dh);
         let session_lock_state = SessionLockManagerState::new::<Self, _>(&dh, |_| true);
@@ -1966,6 +1969,7 @@ impl ShojiWM {
             image_copy_capture_sessions: std::collections::HashMap::new(),
             image_copy_capture_pending: Vec::new(),
             hyprland_toplevel_export_state,
+            liquid_glass_state,
             single_pixel_buffer_state,
             alpha_modifier_state,
             fixes_state,
