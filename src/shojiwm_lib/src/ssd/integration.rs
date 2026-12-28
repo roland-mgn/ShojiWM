@@ -165,6 +165,9 @@ fn apply_shader_uniform_fast_update(
             )));
         };
         validate_shader_uniform(&computed_effect.shader, node_id, *stage_index, name)?;
+        if crate::liquid_glass::render::resolved(&computed_effect.shader, 1.0).is_some() {
+            continue;
+        }
 
         for buffer in shader_buffers
             .iter()
@@ -254,7 +257,16 @@ fn apply_shader_uniform_fast_update(
             .iter_mut()
             .filter(|buffer| buffer.owner_node_id.as_deref() == Some(node_id.as_str()))
         {
-            if set_shader_uniform(&mut buffer.shader, *stage_index, name, value) {
+            let scale = buffer.node_shape.layout_scale as f32;
+            if let Some(glass) =
+                crate::liquid_glass::render::resolved(&computed_effect.shader, scale)
+            {
+                if buffer.shader != glass {
+                    buffer.shader = glass;
+                    update.rendered_changed = true;
+                    update.damage_rects.push(buffer.rect);
+                }
+            } else if set_shader_uniform(&mut buffer.shader, *stage_index, name, value) {
                 update.rendered_changed = true;
                 update.damage_rects.push(buffer.rect);
             }
@@ -2762,6 +2774,37 @@ impl ShojiWM {
         self.config_runtime.window_closed(window_id)
     }
 
+    /// Gives the glass of the config the looks as they are now, when those have changed.
+    fn refresh_liquid_glass(&mut self) {
+        let version = crate::liquid_glass::version();
+        if std::mem::replace(&mut self.liquid_glass_version, version) == version {
+            return;
+        }
+        let mut changed = false;
+        for cached in self.window_decorations.values_mut() {
+            let order_map = build_render_order_map(&cached.layout);
+            let next = build_shader_buffers(&cached.layout, &order_map);
+            let mut other = cached
+                .shader_buffers
+                .iter()
+                .zip(&next)
+                .filter(|(a, b)| a.shader != b.shader)
+                .peekable();
+            if cached.shader_buffers.len() != next.len() || other.peek().is_none() {
+                continue;
+            }
+            self.pending_decoration_damage.extend_window(
+                &cached.snapshot.id,
+                other.map(|(a, _)| transformed_root_rect(a.rect, cached.visual_transform)),
+            );
+            cached.shader_buffers = next;
+            changed = true;
+        }
+        if changed {
+            self.schedule_redraw();
+        }
+    }
+
     pub fn refresh_window_decorations_for_output(
         &mut self,
         target_output_name: Option<&str>,
@@ -2801,6 +2844,7 @@ impl ShojiWM {
                 })
                 .collect(),
         );
+        self.refresh_liquid_glass();
         let windows: Vec<Window> = {
             timescope::scope!("ssd collect windows");
             self.space.elements().cloned().collect()
@@ -7559,7 +7603,11 @@ fn collect_cached_buffers(
                         .map(|geometry| geometry.rect_precise)
                         .unwrap_or_else(|| node.frame.precise_rect(node.resolved_rect)),
                 ),
-                shader: effect.shader.clone(),
+                shader: crate::liquid_glass::render::resolved(
+                    &effect.shader,
+                    node.frame.scale as f32,
+                )
+                .unwrap_or_else(|| effect.shader.clone()),
                 clip_rect: effect_clip.map(|clip| node.frame.logical_rect(clip.rect)),
                 clip_radius: effect_clip
                     .map(|clip| node.frame.logical_len_rounded(clip.radius).max(0))

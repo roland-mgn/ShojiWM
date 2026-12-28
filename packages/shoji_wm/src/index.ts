@@ -46,6 +46,9 @@ import type {
   ShaderInputHandle,
   BlendMode,
   BlendStageHandle,
+  LiquidGlassLook,
+  LiquidGlassProps,
+  LiquidGlassValues,
   ShaderEffectProps,
   CompiledEffectHandle,
   DualKawaseBlurStageHandle,
@@ -258,7 +261,13 @@ import {
   computed as createComputedSignal,
   isSignal as isReadonlySignal,
 } from "./signals";
-import { resolveAssetPath } from "./shader";
+import {
+  backdropSource,
+  compileEffect,
+  resolveAssetPath,
+  shaderStage,
+  xrayBackdropSource,
+} from "./shader";
 import { overlay } from "./overlay";
 export type { CompositorEffectController } from "./types";
 export { compileOverlayEffect, snapshotSource, installOverlayBridge } from "./overlay";
@@ -698,6 +707,9 @@ export type {
   ShaderInputHandle,
   BlendMode,
   BlendStageHandle,
+  LiquidGlassLook,
+  LiquidGlassProps,
+  LiquidGlassValues,
   ShaderEffectProps,
   CompiledEffectHandle,
   DualKawaseBlurStageHandle,
@@ -1086,6 +1098,57 @@ export function Image(props: ImageProps) {
  */
 export const ShaderEffect =
   defineIntrinsicComponent<ShaderEffectProps>("ShaderEffect");
+
+/** `#rrggbb` or `#rrggbbaa` as four numbers from 0 to 1; nothing for anything else. */
+function hexColor(color: string): [number, number, number, number] {
+  const hex = /^#([0-9a-f]{6})([0-9a-f]{2})?$/i.exec(color);
+  if (!hex) {
+    return [0, 0, 0, 0];
+  }
+  const all = hex[1] + (hex[2] ?? "ff");
+  return [0, 2, 4, 6].map((i) => Number.parseInt(all.slice(i, i + 2), 16) / 255) as [
+    number,
+    number,
+    number,
+    number,
+  ];
+}
+
+/**
+ * Liquid glass over whatever is behind the region of its children, in one of eight looks. How the
+ * looks look is in `~/.config/shojiwm/glass.json`, which apps with liquid glass share and which
+ * applies as soon as it changes.
+ * 子要素の領域の背後にあるものに重なるリキッドグラスです。見た目は 8 種類あり、
+ * `~/.config/shojiwm/glass.json` で変更できます。変更はすぐに反映されます。
+ *
+ * @example The background of a window / ウィンドウの背景
+ * ```tsx
+ * <LiquidGlass look="deep-frosted" style={{ position: "absolute", inset: 0, borderRadius: 12 }} />
+ * ```
+ */
+export function LiquidGlass(props: LiquidGlassProps) {
+  const { look = "regular", tint, dark, behind, app, values, ...rest } = props;
+  const uniforms: ShaderUniformMap = { ...values };
+  if (tint !== undefined) {
+    const part = (i: number) =>
+      isReadonlySignal(tint) ? createComputedSignal(() => hexColor(tint())[i]) : hexColor(tint)[i];
+    uniforms.color = [part(0), part(1), part(2), part(3)];
+  }
+  if (dark !== undefined) {
+    uniforms.ink = isReadonlySignal(dark) ? createComputedSignal(() => (dark() ? 1 : 0)) : dark ? 1 : 0;
+  }
+  if (behind !== undefined) {
+    uniforms.wallpaper = behind === "wallpaper" ? 1 : 0;
+  }
+  // The compositor puts the stages of the look in place of this one.
+  const path = `builtin:liquid-glass/${look}${app ? `/${app}` : ""}`;
+  const shader = compileEffect({
+    input: behind === "wallpaper" ? xrayBackdropSource() : backdropSource(),
+    pipeline: [shaderStage({ kind: "shader-module", path }, { uniforms })],
+    alpha: "preserve",
+  });
+  return ShaderEffect({ ...rest, shader });
+}
 
 /**
  * Binds a Wayland window into the compositor's layout system. Controls

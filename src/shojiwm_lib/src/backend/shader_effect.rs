@@ -3017,7 +3017,11 @@ pub(crate) fn compile_shader_or_fallback<P>(
     mut compile: impl FnMut(&mut GlesRenderer, &str) -> Result<P, ShaderEffectError>,
 ) -> Result<P, ShaderEffectError> {
     let stamp = shader_file_stamp(path);
-    let failure = match fs::read_to_string(path) {
+    let source = match path {
+        crate::liquid_glass::SHADER => Ok(crate::liquid_glass::SHADER_SOURCE.to_owned()),
+        _ => fs::read_to_string(path),
+    };
+    let failure = match source {
         Ok(source) => match compile(renderer, &source) {
             Ok(program) => {
                 BUILT_SHADERS.with(|built| {

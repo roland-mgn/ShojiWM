@@ -47,6 +47,7 @@ pub mod input;
 pub mod keyboard_focus;
 pub mod keyboard_layout;
 pub mod lid_switch;
+pub mod liquid_glass;
 pub mod log_rate_limit;
 pub mod modifier_tap;
 pub mod num_lock;

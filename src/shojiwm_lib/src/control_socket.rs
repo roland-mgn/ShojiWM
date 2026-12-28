@@ -14,6 +14,17 @@
 //! server -> client   "ok\n" | "error: <message>\n"
 //! ```
 //!
+//! The looks of [liquid glass](crate::liquid_glass), for a window that sets them up. What it shows
+//! is forgotten after a few seconds, unless it says so again:
+//!
+//! ```text
+//! client -> server   "glass-looks\n"             the eight looks as they are now
+//! server -> client   "<json>\n"
+//! client -> server   "glass-show <json>\n"       shows a `glass.json` without saving it
+//! client -> server   "glass-show\n"              shows the saved one again
+//! server -> client   "ok\n" | "error: <message>\n"
+//! ```
+//!
 //! `key Super+Return` presses and releases the chord on a virtual keyboard
 //! that goes through the compositor's input path, so it reaches the config's
 //! key binds (see [`crate::virtual_input`]). `key XF86AudioRaiseVolume 800`
@@ -73,6 +84,10 @@ pub enum Command {
     /// `max-fps <value>`: how often a screencast captures
     /// (`COMPOSITOR.portal.screencast`).
     ScreencastMaxFps,
+    /// The looks of liquid glass as they are now, as JSON.
+    GlassLooks,
+    /// Shows these looks, or those of the file again.
+    GlassShow(Option<String>),
 }
 
 /// What a connection asks for.
@@ -104,6 +119,9 @@ impl Command {
             Self::Key { chord, hold_ms } => format!("key {chord} {hold_ms}"),
             Self::SourcePicker => "source-picker".into(),
             Self::ScreencastMaxFps => "screencast-max-fps".into(),
+            Self::GlassLooks => "glass-looks".into(),
+            Self::GlassShow(None) => "glass-show".into(),
+            Self::GlassShow(Some(json)) => format!("glass-show {json}"),
         }
     }
 
@@ -114,7 +132,12 @@ impl Command {
             "reload" => Some(Self::Reload),
             "source-picker" => Some(Self::SourcePicker),
             "screencast-max-fps" => Some(Self::ScreencastMaxFps),
+            "glass-looks" => Some(Self::GlassLooks),
+            "glass-show" => Some(Self::GlassShow(None)),
             _ => {
+                if let Some(json) = line.strip_prefix("glass-show ") {
+                    return Some(Self::GlassShow(Some(json.to_string())));
+                }
                 let mut words = line.strip_prefix("key ")?.split_whitespace();
                 let chord = words.next()?.to_string();
                 let hold_ms = match words.next() {
@@ -195,7 +218,10 @@ pub fn start(
         };
         match request {
             Request::Command(command, reply) => {
-                info!(command = command.to_line(), "control socket command");
+                // One that sets up glass comes many times a second.
+                if !matches!(command, Command::GlassShow(_)) {
+                    info!(command = command.to_line(), "control socket command");
+                }
                 let result = match command {
                     Command::Quit => {
                         state.shutdown();
@@ -219,6 +245,12 @@ pub fn start(
                         "max-fps {}",
                         state.runtime_screencast_max_fps.as_str()
                     )),
+                    Command::GlassLooks => Ok(crate::liquid_glass::all()),
+                    Command::GlassShow(json) => {
+                        let shown = crate::liquid_glass::show(json.as_deref());
+                        state.schedule_redraw();
+                        shown.map(|()| "ok".into())
+                    }
                 };
                 let _ = reply.send(result);
             }
@@ -402,6 +434,9 @@ mod tests {
             },
             Command::SourcePicker,
             Command::ScreencastMaxFps,
+            Command::GlassLooks,
+            Command::GlassShow(None),
+            Command::GlassShow(Some(r#"{"looks":{}}"#.into())),
         ] {
             assert_eq!(
                 Command::parse(&format!("{}\n", command.to_line())),

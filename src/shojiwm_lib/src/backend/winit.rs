@@ -5514,7 +5514,9 @@ fn winit_window_stack_elements(
             if !has_backdrop_source {
                 continue;
             }
-            let use_full_window_snapshot = requires_full_window_snapshot(visual_state);
+            // A snapshot has nothing behind it, so a window with liquid glass is drawn as it is.
+            let use_full_window_snapshot = requires_full_window_snapshot(visual_state)
+                && !window_render::has_liquid_glass(window);
             let used_transform_snapshot_last_frame =
                 state.transform_snapshot_window_ids.contains(&window_id);
             let snapshot_id = state
@@ -6043,6 +6045,23 @@ fn winit_window_stack_elements(
                     })
                     .collect()
                 }
+            };
+            let client_elements = if use_full_window_snapshot {
+                client_elements
+            } else {
+                window_render::with_liquid_glass(
+                    window,
+                    renderer,
+                    client_elements,
+                    &output.name(),
+                    scale,
+                    visual_state.opacity,
+                    |element| {
+                        WinitRenderElements::Decoration(
+                            decoration::DecorationSceneElements::Backdrop(element),
+                        )
+                    },
+                )
             };
             if !use_full_window_snapshot {
                 scene_elements.extend(ssd_popup_scene_elements(

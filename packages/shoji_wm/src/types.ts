@@ -3579,6 +3579,65 @@ export interface ShaderEffectProps extends ComponentProps {
   id?: string;
 }
 
+/** The looks of liquid glass. / リキッドグラスの見た目。 */
+export type LiquidGlassLook =
+  | "regular"
+  | "clear"
+  | "tinted"
+  | "tinted-clear"
+  | "theme"
+  | "theme-clear"
+  | "frosted"
+  | "deep-frosted";
+
+/**
+ * The values of a look, as in `glass.json`. Lengths are logical pixels.
+ * 見た目の値。`glass.json` と同じです。長さは論理ピクセルです。
+ */
+export interface LiquidGlassValues {
+  /** The blur, as a standard deviation. / ぼかしの標準偏差。 */
+  blur?: MaybeSignal<number>;
+  /** How far the edge bends, as a part of the thickness, and how wide that edge is. / 縁の曲がりの強さと縁の幅。 */
+  bend?: MaybeSignal<number>;
+  edge?: MaybeSignal<number>;
+  /** How far red and blue part at the edge. / 縁での色のずれ。 */
+  split?: MaybeSignal<number>;
+  /** How round the edge comes up. / 縁の丸み。 */
+  softness?: MaybeSignal<number>;
+  /** How many times as big things look in it. / 中のものの拡大率。 */
+  enlarge?: MaybeSignal<number>;
+  /** How much brighter it is than what is behind it, and what it has at least, over black. / 明るさと、黒の上での最低の明るさ。 */
+  brightness?: MaybeSignal<number>;
+  least?: MaybeSignal<number>;
+  /** How strong the colors of what is behind it are; `1` leaves them. / 背後の色の強さ。`1` でそのままです。 */
+  strength?: MaybeSignal<number>;
+  /** How much of `tint` it takes, and how far it is near black or near white. / `tint` の色の量と、黒または白への近さ。 */
+  tint?: MaybeSignal<number>;
+  theme?: MaybeSignal<number>;
+  shine?: MaybeSignal<number>;
+  border?: MaybeSignal<number>;
+  grain?: MaybeSignal<number>;
+}
+
+/**
+ * Props for `<LiquidGlass/>`.
+ * `<LiquidGlass/>` の props。
+ */
+export interface LiquidGlassProps extends Omit<ShaderEffectProps, "shader"> {
+  /** `"regular"` when left out. / 省略すると `"regular"`。 */
+  look?: LiquidGlassLook;
+  /** The color of the tinted looks, `#rrggbb` or `#rrggbbaa`. / 色付きの見た目の色。 */
+  tint?: MaybeSignal<string>;
+  /** Dark glass for light words, which is the default, or pale glass for dark ones. / 明るい文字のための暗いガラス（既定）か、暗い文字のための明るいガラスか。 */
+  dark?: MaybeSignal<boolean>;
+  /** Everything behind the window, or only the wallpaper. The look decides when left out. / ウィンドウの背後すべてか、壁紙だけか。省略すると見た目に従います。 */
+  behind?: "everything" | "wallpaper";
+  /** Takes the looks that `glass.json` has for this app id. / `glass.json` にあるこのアプリ ID 用の見た目を使います。 */
+  app?: string;
+  /** Values of its own over those of the look. / 見た目の値を上書きします。 */
+  values?: LiquidGlassValues;
+}
+
 /**
  * Props for `<ManagedWindow/>` — the anchor that binds a Wayland window into
  * the compositor's layout system. Controls placement, workspace assignment,

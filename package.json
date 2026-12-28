@@ -22,6 +22,7 @@
     "test:screencast": "node --import tsx --test tests/screencast.test.ts",
     "test:scene3d-optimize": "node --import tsx --test tests/scene3d-optimize.test.ts",
     "test:solid-style": "node --import tsx --test tests/solid-style.test.ts",
+    "test:liquid-glass": "node --import tsx --test tests/liquid-glass.test.ts",
     "test:overview": "node --import tsx --test tests/overview.test.ts"
   },
   "devDependencies": {

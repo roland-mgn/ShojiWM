@@ -15910,7 +15910,9 @@ fn tty_window_stack_elements(
             if !has_backdrop_source {
                 continue;
             }
-            let use_full_window_snapshot = requires_full_window_snapshot(visual_state);
+            // A snapshot has nothing behind it, so a window with liquid glass is drawn as it is.
+            let use_full_window_snapshot = requires_full_window_snapshot(visual_state)
+                && !window_render::has_liquid_glass(window);
             let used_transform_snapshot_last_frame =
                 transform_snapshot_window_ids.contains(&window_id);
             if use_full_window_snapshot {
@@ -17566,6 +17568,23 @@ fn tty_window_stack_elements(
                 );
             }
 
+            let client_elements = if use_full_window_snapshot {
+                client_elements
+            } else {
+                window_render::with_liquid_glass(
+                    window,
+                    &mut *renderer,
+                    client_elements,
+                    &output.name(),
+                    scale,
+                    visual_state.opacity,
+                    |element| {
+                        TtyRenderElements::Decoration(
+                            decoration::DecorationSceneElements::Backdrop(element),
+                        )
+                    },
+                )
+            };
             let (subsurfaces_above, subsurfaces_below, client_elements) = if separate_subsurfaces {
                 let groups = subsurface_groups_for_window(
                     window,
