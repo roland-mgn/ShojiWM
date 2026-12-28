@@ -245,6 +245,17 @@ pub fn shader_stage(path: &str) -> ShaderStage {
     }
 }
 
+/// Liquid glass in one of the looks of `glass.json`, such as `"frosted"`, as the only stage of the
+/// effect of a [`ShaderEffect`](crate::ShaderEffect). Its uniforms are `color`, `ink` (`1.0` for
+/// light words on it), `wallpaper` and the values of the look by their name.
+pub fn liquid_glass(look: &str) -> ShaderStage {
+    ShaderStage {
+        path: format!("{}/{look}", shojiwm_lib::liquid_glass::SHADER),
+        uniforms: Vec::new(),
+        textures: Vec::new(),
+    }
+}
+
 impl ShaderStage {
     pub fn uniform(mut self, name: &str, value: impl Into<Prop<Uniform>>) -> Self {
         self.uniforms.push((name.to_owned(), value.into()));

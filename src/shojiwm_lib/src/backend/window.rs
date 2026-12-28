@@ -733,7 +733,11 @@ pub fn with_liquid_glass<E: smithay::backend::renderer::element::Element>(
     };
     let surface = toplevel.wl_surface();
     let app = with_states(surface, |states| {
-        let role = states.data_map.get::<XdgToplevelSurfaceData>()?.lock().ok()?;
+        let role = states
+            .data_map
+            .get::<XdgToplevelSurfaceData>()?
+            .lock()
+            .ok()?;
         role.app_id.clone()
     });
     crate::liquid_glass::render::with_glass(

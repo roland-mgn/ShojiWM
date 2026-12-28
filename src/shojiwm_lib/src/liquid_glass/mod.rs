@@ -105,14 +105,37 @@ impl Default for Look {
 impl Look {
     fn built_in(name: &str) -> Self {
         let regular = Self::default();
-        let clear = Self { blur: 0.0, brightness: 0.12, least: 0.07, strength: 1.1, ..regular };
+        let clear = Self {
+            blur: 0.0,
+            brightness: 0.12,
+            least: 0.07,
+            strength: 1.1,
+            ..regular
+        };
         match name {
             "clear" => clear,
-            "tinted" => Self { tint: 0.85, ..regular },
-            "tinted-clear" => Self { tint: 0.45, ..clear },
-            "theme" => Self { theme: 0.72, ..regular },
-            "theme-clear" => Self { theme: 0.45, ..clear },
-            "frosted" => Self { blur: 14.0, theme: 0.55, shadow: 0.34, ..regular },
+            "tinted" => Self {
+                tint: 0.85,
+                ..regular
+            },
+            "tinted-clear" => Self {
+                tint: 0.45,
+                ..clear
+            },
+            "theme" => Self {
+                theme: 0.72,
+                ..regular
+            },
+            "theme-clear" => Self {
+                theme: 0.45,
+                ..clear
+            },
+            "frosted" => Self {
+                blur: 14.0,
+                theme: 0.55,
+                shadow: 0.34,
+                ..regular
+            },
             "deep-frosted" => Self {
                 blur: 40.0,
                 bend: 0.02,
@@ -135,7 +158,13 @@ impl Look {
 
     /// Within what can be drawn, whatever a file or a socket says.
     fn sane(self) -> Self {
-        let n = |v: f32, low: f32, high: f32| if v.is_finite() { v.clamp(low, high) } else { low };
+        let n = |v: f32, low: f32, high: f32| {
+            if v.is_finite() {
+                v.clamp(low, high)
+            } else {
+                low
+            }
+        };
         Self {
             blur: n(self.blur, 0.0, 80.0),
             bend: n(self.bend, 0.0, 1.0),
@@ -232,6 +261,8 @@ pub fn path() -> Option<PathBuf> {
 
 struct Current {
     looks: Looks,
+    /// Goes up whenever the looks are others.
+    version: u64,
     /// What a window that sets them up shows, and when it last said so.
     shown: Option<(Looks, Instant)>,
     stamp: Option<(SystemTime, u64)>,
@@ -240,7 +271,7 @@ struct Current {
 
 thread_local! {
     static CURRENT: RefCell<Current> = const {
-        RefCell::new(Current { looks: Looks { file: File { default: None, looks: BTreeMap::new(), apps: BTreeMap::new() } }, shown: None, stamp: None, checked: None })
+        RefCell::new(Current { looks: Looks { file: File { default: None, looks: BTreeMap::new(), apps: BTreeMap::new() } }, version: 1, shown: None, stamp: None, checked: None })
     };
 }
 
@@ -252,6 +283,20 @@ const EVERY: Duration = Duration::from_millis(500);
 
 /// The look that `app` gets for `name`, as it is now.
 pub fn look(name: &str, app: Option<&str>) -> Look {
+    now(|c| {
+        c.shown
+            .as_ref()
+            .map_or(&c.looks, |(looks, _)| looks)
+            .get(name, app)
+    })
+}
+
+/// Another number whenever the looks have changed.
+pub fn version() -> u64 {
+    now(|c| c.version)
+}
+
+fn now<T>(f: impl FnOnce(&Current) -> T) -> T {
     CURRENT.with(|c| {
         let c = &mut *c.borrow_mut();
         if c.checked.is_none_or(|at| at.elapsed() > EVERY) {
@@ -260,8 +305,9 @@ pub fn look(name: &str, app: Option<&str>) -> Look {
         }
         if c.shown.as_ref().is_some_and(|(_, at)| at.elapsed() > SHOWN) {
             c.shown = None;
+            c.version += 1;
         }
-        c.shown.as_ref().map_or(&c.looks, |(looks, _)| looks).get(name, app)
+        f(c)
     })
 }
 
@@ -275,14 +321,20 @@ impl Current {
             return;
         }
         self.stamp = stamp;
+        self.version += 1;
         if stamp.is_none() {
             self.looks = Looks::default();
             return;
         }
-        match std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|t| Looks::parse(&t)) {
+        match std::fs::read_to_string(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|t| Looks::parse(&t))
+        {
             Ok(looks) => self.looks = looks,
             // Those before it stay.
-            Err(error) => tracing::warn!(path = %path.display(), %error, "glass.json has a mistake; keeping the last looks"),
+            Err(error) => {
+                tracing::warn!(path = %path.display(), %error, "glass.json has a mistake; keeping the last looks")
+            }
         }
     }
 }
@@ -292,6 +344,9 @@ pub fn show(json: Option<&str>) -> Result<(), String> {
     let looks = json.map(Looks::parse).transpose()?;
     CURRENT.with(|c| {
         let c = &mut *c.borrow_mut();
+        if c.shown.as_ref().map(|(l, _)| l) != looks.as_ref() {
+            c.version += 1;
+        }
         c.shown = looks.map(|l| (l, Instant::now()));
         c.checked = None;
     });
@@ -310,25 +365,42 @@ mod tests {
 
     #[test]
     fn a_file_changes_only_what_it_names() {
-        let looks = Looks::parse(r#"{"looks":{"clear":{"bend":0.5}},"apps":{"clock":{"clear":{"shine":0.4}}}}"#).unwrap();
+        let looks = Looks::parse(
+            r#"{"looks":{"clear":{"bend":0.5}},"apps":{"clock":{"clear":{"shine":0.4}}}}"#,
+        )
+        .unwrap();
         let (all, clock) = (looks.get("clear", None), looks.get("clear", Some("clock")));
         assert_eq!((all.bend, all.shine), (0.5, Look::built_in("clear").shine));
         assert_eq!((clock.bend, clock.shine), (0.5, 0.4));
-        assert_eq!(looks.get("frosted", Some("clock")), Look::built_in("frosted"));
+        assert_eq!(
+            looks.get("frosted", Some("clock")),
+            Look::built_in("frosted")
+        );
     }
 
     #[test]
     fn a_file_with_a_mistake_is_no_file() {
-        for text in ["", "{", r#"{"looks":{"clera":{}}}"#, r#"{"looks":{"clear":{"bend":"lots"}}}"#, r#"{"default":"nice"}"#] {
+        for text in [
+            "",
+            "{",
+            r#"{"looks":{"clera":{}}}"#,
+            r#"{"looks":{"clear":{"bend":"lots"}}}"#,
+            r#"{"default":"nice"}"#,
+        ] {
             assert!(Looks::parse(text).is_err(), "{text}");
         }
     }
 
     #[test]
     fn values_stay_within_what_can_be_drawn() {
-        let looks = Looks::parse(r#"{"looks":{"regular":{"blur":1e9,"edge":-4,"behind":"wallpaper"}}}"#).unwrap();
+        let looks =
+            Looks::parse(r#"{"looks":{"regular":{"blur":1e9,"edge":-4,"behind":"wallpaper"}}}"#)
+                .unwrap();
         let look = looks.get("regular", None);
-        assert_eq!((look.blur, look.edge, look.behind), (80.0, 1.0, Behind::Wallpaper));
+        assert_eq!(
+            (look.blur, look.edge, look.behind),
+            (80.0, 1.0, Behind::Wallpaper)
+        );
     }
 
     #[test]

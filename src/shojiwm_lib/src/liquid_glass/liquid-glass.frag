@@ -1,7 +1,8 @@
 // Liquid glass over all that is drawn below it. `tex` is that with the blur of the look, and `sharp` the
 // same without. Lengths are physical pixels, from the top left of what is drawn here.
 //
-// Pieces that reach for each other are one body, as the drops of a liquid.
+// Pieces that reach for each other are one body, as the drops of a liquid. Without any (`count` 0) all of
+// the node that this is on is one, with its corners and those of what clips it.
 
 const int PIECES = 8;
 
@@ -18,6 +19,11 @@ uniform vec4 colour;         // brightness, the least over black, strength, tint
 uniform vec4 more;           // frost, grain, wobble, theme
 uniform vec4 clip_box;       // left, top, right, bottom
 uniform vec2 clip_fade;      // at the top and at the bottom
+
+vec4 g_box;
+vec4 g_corners;
+vec4 g_clip;
+vec4 g_clip_corners;
 
 float g_luma(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
 
@@ -40,6 +46,7 @@ float g_piece(vec2 p, vec2 middle, vec2 half_size, float corner) {
 
 // A piece that reaches for others joins those before it, up to the last one that doesn't.
 float g_field(vec2 p) {
+    if (count < 0.5) { return max(shoji_rrect_sdf(p, g_box, g_corners), shoji_rrect_sdf(p, g_clip, g_clip_corners)); }
     float others = 1e5;
     float d = 1e5;
     float cut = -1e5;
@@ -87,6 +94,10 @@ float g_noise(vec2 cell) {
 vec4 shader_main(EffectContext effect) {
     vec2 p = effect_content_phy_px(effect);
     float scale = effect.scale;
+    g_box = effect.frame_rect_phy_px - vec4(effect.content_rect_phy_px.xy, 0.0, 0.0);
+    g_corners = effect.frame_radius_phy_px;
+    g_clip = effect.has_clip ? effect.clip_rect_phy_px - vec4(effect.content_rect_phy_px.xy, 0.0, 0.0) : g_box;
+    g_clip_corners = effect.has_clip ? effect.clip_radius_phy_px : g_corners;
     float seen = step(clip_box.x, p.x) * step(p.x, clip_box.z) * step(clip_box.y, p.y) * step(p.y, clip_box.w);
     if (clip_fade.x > 0.0) { seen *= smoothstep(clip_box.y, clip_box.y + clip_fade.x, p.y); }
     if (clip_fade.y > 0.0) { seen *= smoothstep(clip_box.w, clip_box.w - clip_fade.y, p.y); }
@@ -105,6 +116,16 @@ vec4 shader_main(EffectContext effect) {
     float glow = 0.0;
     float sum = 1e-6;
     float wet = 1e-6;
+    if (count < 0.5) {
+        thick = min(g_box.z, g_box.w) * 0.5;
+        ink = shapes[0].z;
+        there = shapes[0].w;
+        tint = tints[0];
+        view = views[0].xyz;
+        middle = g_box.xy + g_box.zw * 0.5;
+        sum = 1.0;
+        wet = 1.0;
+    }
     for (int i = 0; i < PIECES; i++) {
         if (float(i) >= count) { break; }
         vec2 h = g_half(i);
@@ -157,8 +178,10 @@ vec4 shader_main(EffectContext effect) {
     float y = abs(q.y);
     y = y > still ? still + (y - still) / max(view.y, 0.1) : y;
     q = middle + vec2(q.x / max(view.x, 0.1), sign(q.y) * y);
-    vec2 at = q + inward * bend * reach;
-    vec2 fringe = inward * coherence * g_curl(t, max(edge * 0.5, 1.0)) * lens.z * thin;
+    // Over a line of words only its two ends bend, so that what they are on keeps its edges.
+    vec2 way = still > 0.0 ? vec2(inward.x * abs(inward.x), 0.0) : inward;
+    vec2 at = q + way * bend * reach;
+    vec2 fringe = way * coherence * g_curl(t, max(edge * 0.5, 1.0)) * lens.z * thin;
     vec3 c = g_behind(effect, at);
     if (lens.z > 0.01) {
         c.r = g_behind(effect, at - fringe).r;

@@ -17579,9 +17579,9 @@ fn tty_window_stack_elements(
                     scale,
                     visual_state.opacity,
                     |element| {
-                        TtyRenderElements::Decoration(decoration::DecorationSceneElements::Backdrop(
-                            element,
-                        ))
+                        TtyRenderElements::Decoration(
+                            decoration::DecorationSceneElements::Backdrop(element),
+                        )
                     },
                 )
             };

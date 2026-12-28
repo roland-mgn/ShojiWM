@@ -14,7 +14,13 @@ pub use self::generated::server::{
     shoji_liquid_glass_v1::{self, ShojiLiquidGlassV1},
 };
 
-#[allow(missing_docs, dead_code, non_camel_case_types, unused_imports, clippy::all)]
+#[allow(
+    missing_docs,
+    dead_code,
+    non_camel_case_types,
+    unused_imports,
+    clippy::all
+)]
 mod generated {
     pub mod server {
         use smithay::reexports::wayland_server;
@@ -109,7 +115,9 @@ impl LiquidGlassState {
             + Dispatch<ShojiLiquidGlassV1, GlassData>
             + 'static,
     {
-        Self { global: display.create_global::<D, ShojiLiquidGlassManagerV1, _>(1, ()) }
+        Self {
+            global: display.create_global::<D, ShojiLiquidGlassManagerV1, _>(1, ()),
+        }
     }
 
     pub fn global(&self) -> GlobalId {
@@ -153,15 +161,27 @@ where
             return;
         };
         let taken = with_states(&surface, |states| {
-            states.data_map.insert_if_missing_threadsafe(HasGlass::default);
-            let has = states.data_map.get::<HasGlass>().map(|h| h.0.swap(true, Ordering::Relaxed));
+            states
+                .data_map
+                .insert_if_missing_threadsafe(HasGlass::default);
+            let has = states
+                .data_map
+                .get::<HasGlass>()
+                .map(|h| h.0.swap(true, Ordering::Relaxed));
             has.unwrap_or(false)
         });
         if !taken {
             LIVE.fetch_add(1, Ordering::Relaxed);
         }
         // It has to be initialized either way.
-        data_init.init(id, GlassData { surface: surface.downgrade(), only: !taken, list: Mutex::default() });
+        data_init.init(
+            id,
+            GlassData {
+                surface: surface.downgrade(),
+                only: !taken,
+                list: Mutex::default(),
+            },
+        );
         if taken {
             manager.post_error(
                 shoji_liquid_glass_manager_v1::Error::AlreadyExists,
@@ -188,7 +208,10 @@ where
         let mut list = data.list.lock().unwrap_or_else(|e| e.into_inner());
         match request {
             Request::Group { look } => {
-                list.push(Group { look, ..Group::default() });
+                list.push(Group {
+                    look,
+                    ..Group::default()
+                });
                 return;
             }
             Request::Set => {
@@ -220,14 +243,27 @@ where
             return;
         };
         match request {
-            Request::GroupClip { x, y, width, height, top, bottom } => {
+            Request::GroupClip {
+                x,
+                y,
+                width,
+                height,
+                top,
+                bottom,
+            } => {
                 group.clip = Some(Clip {
                     rect: [x, y, width, height].map(|v| v as f32),
                     fade: [top as f32, bottom as f32],
                 });
                 return;
             }
-            Request::Piece { x, y, width, height, radius } => {
+            Request::Piece {
+                x,
+                y,
+                width,
+                height,
+                radius,
+            } => {
                 if group.pieces.len() > 4 * PIECES {
                     group.pieces.pop();
                 }
@@ -252,14 +288,26 @@ where
         match request {
             Request::Ink { light } => piece.ink = (light as f32).clamp(0.0, 1.0),
             Request::Opacity { opacity } => piece.opacity = (opacity as f32).clamp(0.0, 1.0),
-            Request::Tint { colour } => piece.tint = colour.to_be_bytes().map(|b| f32::from(b) / 255.0),
+            Request::Tint { colour } => {
+                piece.tint = colour.to_be_bytes().map(|b| f32::from(b) / 255.0)
+            }
             Request::Reach { distance, in_line } => {
                 let far = (distance as f32).clamp(0.0, 200.0);
                 piece.reach = if in_line != 0 { -far } else { far };
             }
-            Request::Press { x, y, much } => piece.press = [x as f32, y as f32, (much as f32).clamp(-1.0, 2.0)],
-            Request::View { across, down, still } => {
-                piece.view = [(across as f32).clamp(0.1, 10.0), (down as f32).clamp(0.1, 10.0), (still as f32).max(0.0)];
+            Request::Press { x, y, much } => {
+                piece.press = [x as f32, y as f32, (much as f32).clamp(-1.0, 2.0)]
+            }
+            Request::View {
+                across,
+                down,
+                still,
+            } => {
+                piece.view = [
+                    (across as f32).clamp(0.1, 10.0),
+                    (down as f32).clamp(0.1, 10.0),
+                    (still as f32).max(0.0),
+                ];
             }
             _ => {}
         }
@@ -277,7 +325,11 @@ where
             if let Some(has) = states.data_map.get::<HasGlass>() {
                 has.0.store(false, Ordering::Relaxed);
             }
-            states.cached_state.get::<GlassCachedState>().pending().groups = Arc::default();
+            states
+                .cached_state
+                .get::<GlassCachedState>()
+                .pending()
+                .groups = Arc::default();
         });
     }
 }
